@@ -19,6 +19,7 @@ package rpc
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync/atomic"
@@ -136,7 +137,7 @@ func TestActivateSubscriptionsRemovesFailedSubscription(t *testing.T) {
 		wantClose bool
 	}{
 		{"write failure", &failingConn{}, 1, errTestWrite, true},
-		{"buffer full", &recordingConn{}, maxNotifierBuffer + 1, errNotifierBufferFull, false},
+		{"buffer full", &recordingConn{}, maxNotifierBuffer + 1, errNotifierBufferFull, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -169,6 +170,30 @@ func TestActivateSubscriptionsRemovesFailedSubscription(t *testing.T) {
 				t.Errorf("connection closed: have %v, want %v", closed, tt.wantClose)
 			}
 		})
+	}
+}
+
+func TestActivateSubscriptionsEncodingFailureKeepsConnection(t *testing.T) {
+	t.Parallel()
+
+	conn := &recordingConn{}
+	h := newSubscriptionTestHandler(conn)
+	n := &Notifier{h: h, namespace: "test"}
+	sub := n.CreateSubscription()
+	n.Notify(sub.ID, make(chan int)) // channels cannot be JSON-encoded
+	h.addSubscriptions([]*Notifier{n})
+
+	h.activateSubscriptions([]*Notifier{n})
+
+	if _, ok := h.serverSubs[sub.ID]; ok {
+		t.Error("subscription still registered after failed activation")
+	}
+	var encErr *json.UnsupportedTypeError
+	if err := <-sub.Err(); !errors.As(err, &encErr) {
+		t.Errorf("subscription error: have %v, want *json.UnsupportedTypeError", err)
+	}
+	if conn.closeCount() != 0 {
+		t.Error("connection closed after an encoding failure")
 	}
 }
 

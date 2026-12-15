@@ -29,6 +29,14 @@ const maxNotifierBuffer = 10000
 // maxNotifierBuffer notifications before it was activated.
 var errNotifierBufferFull = errors.New("subscription notification buffer full")
 
+// notifierWriteError is a notification send that failed writing to the connection.
+type notifierWriteError struct {
+	err error
+}
+
+func (e *notifierWriteError) Error() string { return e.err.Error() }
+func (e *notifierWriteError) Unwrap() error { return e.err }
+
 // fail marks the notifier as unable to deliver notifications and releases its buffer.
 // The caller must hold n.mu.
 func (n *Notifier) fail(err error) {
@@ -37,22 +45,29 @@ func (n *Notifier) fail(err error) {
 }
 
 // activateSubscriptions activates the subscriptions created by a call whose response
-// has been written. A subscription that fails to activate is removed, and when the
-// failure came from writing to the connection, the connection is closed.
+// has been written. A subscription that fails to activate is removed, and the connection
+// is closed unless the failure was a notification that could not be encoded.
 func (h *handler) activateSubscriptions(nn []*Notifier) {
 	for _, n := range nn {
 		err := n.activate()
 		if err == nil {
 			continue
 		}
-		h.log.Debug("Subscription activation failed", "err", err)
+		h.log.Warn("Subscription activation failed", "err", err)
 		if n.sub != nil {
 			h.removeServerSubscription(n.sub.ID, err)
 		}
-		if !errors.Is(err, errNotifierBufferFull) {
+		if closesConnection(err) {
 			h.closeConn()
 		}
 	}
+}
+
+// closesConnection reports whether an activation failure ends the connection: a failed
+// write, or a full buffer, which the client would otherwise never learn of.
+func closesConnection(err error) bool {
+	var writeErr *notifierWriteError
+	return errors.As(err, &writeErr) || errors.Is(err, errNotifierBufferFull)
 }
 
 // removeServerSubscription delivers err to the subscription with the given ID, closes

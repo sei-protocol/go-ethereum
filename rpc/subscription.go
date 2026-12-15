@@ -196,7 +196,10 @@ func (n *Notifier) send(sub *Subscription, data any) error {
 		Method:  n.namespace + notificationMethodSuffix,
 		Params:  params,
 	}
-	return n.h.conn.writeJSON(context.Background(), &msg, false)
+	if err := n.h.conn.writeJSON(context.Background(), &msg, false); err != nil {
+		return &notifierWriteError{err} // Sei
+	}
+	return nil
 }
 
 // A Subscription is created by a notifier and tied to that notifier. The client can use
