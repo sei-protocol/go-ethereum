@@ -282,9 +282,7 @@ func (h *handler) handleBatch(msgs []*jsonrpcMessage, release func()) {
 		h.addSubscriptions(cp.notifiers)
 		release()
 		callBuffer.write(batchCtx, h.conn)
-		for _, n := range cp.notifiers {
-			n.activate()
-		}
+		h.activateSubscriptions(cp.notifiers) // Sei
 	})
 }
 
@@ -379,9 +377,7 @@ func (h *handler) handleNonBatchCall(cp *callProc, msg *jsonrpcMessage, release 
 
 	// Enable notification sending of subscriptions, since the response with
 	// subscription ID has now been sent.
-	for _, n := range cp.notifiers {
-		n.activate()
-	}
+	h.activateSubscriptions(cp.notifiers) // Sei
 }
 
 // close cancels all requests except for inflightReq and waits for

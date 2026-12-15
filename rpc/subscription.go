@@ -108,6 +108,7 @@ type Notifier struct {
 	buffer       []any
 	callReturned bool
 	activated    bool
+	failed       error // Sei: set when the subscription can no longer deliver notifications
 }
 
 // CreateSubscription returns a new subscription that is coupled to the
@@ -138,8 +139,15 @@ func (n *Notifier) Notify(id ID, data any) error {
 	} else if n.sub.ID != id {
 		panic("Notify with wrong ID")
 	}
+	if n.failed != nil { // Sei
+		return n.failed
+	}
 	if n.activated {
 		return n.send(n.sub, data)
+	}
+	if len(n.buffer) >= maxNotifierBuffer { // Sei
+		n.fail(errNotifierBufferFull)
+		return n.failed
 	}
 	n.buffer = append(n.buffer, data)
 	return nil
@@ -161,11 +169,16 @@ func (n *Notifier) activate() error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
+	if n.failed != nil { // Sei
+		return n.failed
+	}
 	for _, data := range n.buffer {
 		if err := n.send(n.sub, data); err != nil {
+			n.fail(err) // Sei
 			return err
 		}
 	}
+	n.buffer = nil
 	n.activated = true
 	return nil
 }
