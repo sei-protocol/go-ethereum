@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -149,7 +150,7 @@ func TestActivateSubscriptionsRemovesFailedSubscription(t *testing.T) {
 			}
 			h.addSubscriptions([]*Notifier{n})
 
-			h.activateSubscriptions([]*Notifier{n})
+			h.activateSubscriptions([]*Notifier{n}, nil)
 
 			if _, ok := h.serverSubs[sub.ID]; ok {
 				t.Error("subscription still registered after failed activation")
@@ -183,7 +184,7 @@ func TestActivateSubscriptionsEncodingFailureKeepsConnection(t *testing.T) {
 	n.Notify(sub.ID, make(chan int)) // channels cannot be JSON-encoded
 	h.addSubscriptions([]*Notifier{n})
 
-	h.activateSubscriptions([]*Notifier{n})
+	h.activateSubscriptions([]*Notifier{n}, nil)
 
 	if _, ok := h.serverSubs[sub.ID]; ok {
 		t.Error("subscription still registered after failed activation")
@@ -207,7 +208,7 @@ func TestActivateSubscriptionsKeepsActivatedSubscription(t *testing.T) {
 	n.Notify(sub.ID, 1)
 	h.addSubscriptions([]*Notifier{n})
 
-	h.activateSubscriptions([]*Notifier{n})
+	h.activateSubscriptions([]*Notifier{n}, nil)
 
 	if _, ok := h.serverSubs[sub.ID]; !ok {
 		t.Error("activated subscription was removed")
@@ -229,3 +230,97 @@ func (c *recordingConn) writeJSON(ctx context.Context, msg *jsonrpcMessage, isEr
 
 func (c *recordingConn) close()            { c.closeCalls.Add(1) }
 func (c *recordingConn) closeCount() int32 { return c.closeCalls.Load() }
+
+// silentSubscriptionService creates subscriptions that send no notifications.
+type silentSubscriptionService struct{}
+
+func (silentSubscriptionService) Silent(ctx context.Context) (*Subscription, error) {
+	notifier, supported := NotifierFromContext(ctx)
+	if !supported {
+		return nil, ErrNotificationsUnsupported
+	}
+	return notifier.CreateSubscription(), nil
+}
+
+// newSilentSubscriptionHandler returns a handler that serves silentSubscriptionService
+// under the "test" namespace on conn.
+func newSilentSubscriptionHandler(t *testing.T, conn jsonWriter) *handler {
+	t.Helper()
+	reg := new(serviceRegistry)
+	if err := reg.registerName("test", silentSubscriptionService{}); err != nil {
+		t.Fatal(err)
+	}
+	h := newHandler(context.Background(), conn, sequentialIDGenerator(), reg, 0, 0, nil, handlerSeiConfig{})
+	h.allowSubscribe = true
+	return h
+}
+
+// TestResponseWriteFailureRemovesSubscription checks that a subscription whose
+// subscribe response could not be written is removed and the connection closed, even
+// when no notification was buffered.
+func TestResponseWriteFailureRemovesSubscription(t *testing.T) {
+	t.Parallel()
+
+	subscribe := func(id int) *jsonrpcMessage {
+		return &jsonrpcMessage{
+			Version: vsn,
+			ID:      json.RawMessage(strconv.Itoa(id)),
+			Method:  "test" + subscribeMethodSuffix,
+			Params:  json.RawMessage(`["silent"]`),
+		}
+	}
+	tests := []struct {
+		name   string
+		handle func(h *handler)
+	}{
+		{"single call", func(h *handler) { h.handleMsg(subscribe(1), func() {}) }},
+		{"batch", func(h *handler) {
+			h.handleBatch([]*jsonrpcMessage{subscribe(1), subscribe(2)}, func() {})
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conn := &failingConn{}
+			h := newSilentSubscriptionHandler(t, conn)
+
+			tt.handle(h)
+			h.callWG.Wait()
+
+			h.subLock.Lock()
+			remaining := len(h.serverSubs)
+			h.subLock.Unlock()
+			if remaining != 0 {
+				t.Errorf("%d subscriptions still registered after the response write failed", remaining)
+			}
+			if conn.closeCount() == 0 {
+				t.Error("connection not closed after the response write failed")
+			}
+		})
+	}
+}
+
+// TestResponseWrittenKeepsSubscription checks that a subscription whose subscribe
+// response was written stays registered.
+func TestResponseWrittenKeepsSubscription(t *testing.T) {
+	t.Parallel()
+
+	conn := &recordingConn{}
+	h := newSilentSubscriptionHandler(t, conn)
+	h.handleMsg(&jsonrpcMessage{
+		Version: vsn,
+		ID:      json.RawMessage("1"),
+		Method:  "test" + subscribeMethodSuffix,
+		Params:  json.RawMessage(`["silent"]`),
+	}, func() {})
+	h.callWG.Wait()
+
+	h.subLock.Lock()
+	remaining := len(h.serverSubs)
+	h.subLock.Unlock()
+	if remaining != 1 {
+		t.Errorf("%d subscriptions registered, want 1", remaining)
+	}
+	if conn.closeCount() != 0 {
+		t.Error("connection closed after a successful response write")
+	}
+}

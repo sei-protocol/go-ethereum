@@ -114,6 +114,7 @@ type batchCallBuffer struct {
 	calls []*jsonrpcMessage
 	resp  []*jsonrpcMessage
 	wrote bool
+	err   error // Sei: error from writing the responses
 }
 
 // nextCall returns the next unprocessed message.
@@ -142,11 +143,14 @@ func (b *batchCallBuffer) pushResponse(answer *jsonrpcMessage) {
 }
 
 // write sends the responses.
-func (b *batchCallBuffer) write(ctx context.Context, conn jsonWriter) {
+// Sei: it returns the error from writing them, which an earlier respondWithError may
+// have produced.
+func (b *batchCallBuffer) write(ctx context.Context, conn jsonWriter) error {
 	b.mutex.Lock()
 	defer b.mutex.Unlock()
 
 	b.doWrite(ctx, conn, false)
+	return b.err // Sei
 }
 
 // respondWithError sends the responses added so far. For the remaining unanswered call
@@ -174,6 +178,7 @@ func (b *batchCallBuffer) doWrite(ctx context.Context, conn jsonWriter, isErrorR
 		spanCtx, _, spanEnd := telemetry.StartSpanWithTracer(ctx, telemetry.TracerFromContext(ctx), "rpc.writeJSONBatch")
 		err := conn.writeJSONBatch(spanCtx, b.resp, isErrorResponse)
 		spanEnd(&err)
+		b.err = err // Sei
 	}
 }
 
@@ -281,8 +286,8 @@ func (h *handler) handleBatch(msgs []*jsonrpcMessage, release func()) {
 
 		h.addSubscriptions(cp.notifiers)
 		release()
-		callBuffer.write(batchCtx, h.conn)
-		h.activateSubscriptions(cp.notifiers) // Sei
+		writeErr := callBuffer.write(batchCtx, h.conn) // Sei
+		h.activateSubscriptions(cp.notifiers, writeErr)
 	})
 }
 
@@ -327,6 +332,7 @@ func (h *handler) handleNonBatchCall(cp *callProc, msg *jsonrpcMessage, release 
 		timer         *time.Timer
 		cancel        context.CancelFunc
 		responseError error
+		writeErr      error // Sei: error from writing the answer
 	)
 
 	// Set up the SERVER span for tracing.
@@ -372,12 +378,13 @@ func (h *handler) handleNonBatchCall(cp *callProc, msg *jsonrpcMessage, release 
 			writeCtx, _, writeSpanEnd := telemetry.StartSpanWithTracer(outerCtx, h.tracer(), "rpc.writeJSON")
 			err := h.conn.writeJSON(writeCtx, answer, false)
 			writeSpanEnd(&err)
+			writeErr = err // Sei
 		})
 	}
 
 	// Enable notification sending of subscriptions, since the response with
 	// subscription ID has now been sent.
-	h.activateSubscriptions(cp.notifiers) // Sei
+	h.activateSubscriptions(cp.notifiers, writeErr) // Sei
 }
 
 // close cancels all requests except for inflightReq and waits for

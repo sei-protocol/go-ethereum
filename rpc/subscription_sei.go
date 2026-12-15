@@ -44,10 +44,19 @@ func (n *Notifier) fail(err error) {
 	n.buffer = nil
 }
 
-// activateSubscriptions activates the subscriptions created by a call whose response
-// has been written. A subscription that fails to activate is removed, and the connection
-// is closed unless the failure was a notification that could not be encoded.
-func (h *handler) activateSubscriptions(nn []*Notifier) {
+// activateSubscriptions activates the subscriptions created by a call once its response
+// has been written. writeErr is the error from writing that response; when it is set,
+// the client never received the subscription IDs and every subscription fails. A
+// subscription that fails to activate is removed, and the connection is closed unless
+// the failure was a notification that could not be encoded.
+func (h *handler) activateSubscriptions(nn []*Notifier, writeErr error) {
+	if writeErr != nil {
+		for _, n := range nn {
+			n.mu.Lock()
+			n.fail(&notifierWriteError{writeErr})
+			n.mu.Unlock()
+		}
+	}
 	for _, n := range nn {
 		err := n.activate()
 		if err == nil {
