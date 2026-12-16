@@ -632,6 +632,54 @@ func BenchmarkEffectiveGasTip(b *testing.B) {
 			}
 		}
 	})
+
+	b.Run("Uint256", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := tx.EffectiveGasTipUint256(baseFee); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+func TestEffectiveGasTipUint256(t *testing.T) {
+	maxFee := new(uint256.Int).SetAllOne().ToBig()
+	overflow := new(big.Int).Add(maxFee, big.NewInt(1))
+	for _, caps := range [][2]*big.Int{
+		{big.NewInt(100), big.NewInt(3)},
+		{big.NewInt(2), big.NewInt(3)},
+		{new(big.Int), new(big.Int)},
+		{maxFee, maxFee},
+		{overflow, big.NewInt(3)},
+		{maxFee, overflow},
+	} {
+		for _, data := range []TxData{
+			&LegacyTx{GasPrice: caps[0]},
+			&AccessListTx{GasPrice: caps[0]},
+			&DynamicFeeTx{GasFeeCap: caps[0], GasTipCap: caps[1]},
+		} {
+			tx := NewTx(data)
+			for _, baseFee := range []*uint256.Int{new(uint256.Int), uint256.NewInt(2), uint256.NewInt(100), new(uint256.Int).SetAllOne()} {
+				before := *baseFee
+				want, wantErr := tx.EffectiveGasTip(baseFee.ToBig())
+				got, err := tx.EffectiveGasTipUint256(baseFee)
+				if !errors.Is(err, wantErr) {
+					t.Fatalf("type %d, caps %v, base %v: error %v, want %v", tx.Type(), caps, baseFee, err, wantErr)
+				}
+				if err == nil && got.ToBig().Cmp(want) != 0 {
+					t.Fatalf("type %d, caps %v, base %v: tip %v, want %v", tx.Type(), caps, baseFee, got, want)
+				}
+				if *baseFee != before {
+					t.Fatal("base fee mutated")
+				}
+			}
+		}
+	}
+	tx := NewTx(&DynamicFeeTx{GasFeeCap: big.NewInt(2), GasTipCap: big.NewInt(3)})
+	if tip, err := tx.EffectiveGasTipUint256(nil); err != nil || tip != *uint256.NewInt(3) {
+		t.Fatalf("nil base fee: tip %v, error %v, want tip cap 3", tip, err)
+	}
 }
 
 func TestEffectiveGasTipInto(t *testing.T) {
