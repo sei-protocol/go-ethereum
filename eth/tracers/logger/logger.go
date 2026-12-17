@@ -37,6 +37,10 @@ import (
 	"github.com/holiman/uint256"
 )
 
+// ErrTraceLimitExceeded is the error GetResult returns for a trace configured with FailOnLimit
+// whose output passed its Limit.
+var ErrTraceLimitExceeded = errors.New("trace output exceeds the struct log size limit")
+
 // Storage represents a contract's storage.
 type Storage map[common.Hash]common.Hash
 
@@ -47,6 +51,9 @@ type Config struct {
 	DisableStorage   bool // disable storage capture
 	EnableReturnData bool // enable return data capture
 	Limit            int  // maximum size of output, but zero means unlimited
+	// FailOnLimit makes GetResult fail with ErrTraceLimitExceeded when execution continues past
+	// Limit, in place of returning the logs recorded up to it. Only the node sets it.
+	FailOnLimit bool `json:"-"`
 	// Chain overrides, can be used to execute a trace using future fork rules
 	Overrides *params.ChainConfig `json:"overrides,omitempty"`
 }
@@ -291,6 +298,11 @@ func (l *StructLogger) OnOpcode(pc uint64, opcode byte, gas, cost uint64, scope 
 	}
 	// check if already accumulated the size of the response.
 	if l.cfg.Limit != 0 && l.resultSize > l.cfg.Limit {
+		if l.cfg.FailOnLimit {
+			// The trace can no longer be complete, so the recorded steps are released now.
+			l.logs = nil
+			l.Stop(ErrTraceLimitExceeded)
+		}
 		return
 	}
 	var (
