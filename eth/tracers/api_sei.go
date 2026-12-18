@@ -24,15 +24,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/eth/tracers/logger"
 	"github.com/ethereum/go-ethereum/eth/tracers/tracersutils"
 	"github.com/ethereum/go-ethereum/internal/ethapi"
 	"github.com/ethereum/go-ethereum/params"
@@ -57,7 +60,9 @@ type SeiBackend interface {
 	ChainConfigAtHeight(height int64) *params.ChainConfig
 	// GetCustomPrecompiles returns the chain-specific precompiles at height.
 	GetCustomPrecompiles(height int64) map[common.Address]vm.CustomPrecompiledContract
-	// PrepareTx prepares statedb for executing tx, before it is traced.
+	// PrepareTx prepares statedb for executing tx, before it is traced. On a state other
+	// than the native one, it starts tx on a fresh journal, so that reverting to snapshot
+	// 0 discards the changes of PrepareTx along with those of tx.
 	PrepareTx(statedb vm.StateDB, tx *types.Transaction) error
 	// GetBlockContext returns the EVM block context used to execute block on
 	// top of statedb.
@@ -248,15 +253,58 @@ type FailedTxBackend interface {
 	// transaction that bumps the sender's nonce, rather than being rejected with no
 	// effect on the state.
 	KeepsFailedTxs() bool
+	// FailedTxCharged reports whether the chain charged the block transaction txHash,
+	// whose state transition failed with err before execution, its gas limit. The chain
+	// kept the changes it made to such a transaction before the failure, those PrepareTx
+	// replays among them, only if it charged it; otherwise it discarded them and only
+	// bumped the nonce of its sender.
+	FailedTxCharged(ctx context.Context, txHash common.Hash, err error) (bool, error)
 }
 
-// endFailedTx ends tx with EndFailedTx when the chain of the backend keeps the block
-// transactions that fail before execution.
-func (api *API) endFailedTx(hooks *tracing.Hooks, statedb vm.StateDB, tx *types.Transaction, message *core.Message, txctx *Context, err error) (gasUsed uint64, ended bool) {
-	if backend, ok := api.backend.(FailedTxBackend); !ok || !backend.KeepsFailedTxs() {
-		return 0, false
+// endFailedTx ends tx, whose state transition failed with txErr before execution, with
+// EndFailedTx when the chain of the backend keeps such a block transaction, and returns
+// the tracer that reports tx. If the chain did not charge tx, the changes made to
+// statedb since tx started are discarded, as the chain discarded them, and as tracer saw
+// tx start on them, a new tracer reports tx from the state before it.
+func (api *API) endFailedTx(ctx context.Context, tracer *Tracer, tracingStateDB vm.StateDB, statedb vm.SeiStateDB, evm *vm.EVM, tx *types.Transaction, message *core.Message, txctx *Context, config *TraceConfig, txErr error) (*Tracer, uint64, bool, error) {
+	backend, ok := api.backend.(FailedTxBackend)
+	if !ok || !backend.KeepsFailedTxs() || !EndsAsFailedTx(statedb, message, txctx) {
+		return tracer, 0, false, nil
 	}
-	return EndFailedTx(hooks, statedb, tx, message, txctx, err)
+	charged, err := backend.FailedTxCharged(ctx, txctx.TxHash, txErr)
+	if err != nil {
+		return tracer, 0, false, err
+	}
+	if !charged {
+		if tracer, err = api.newTracer(config, txctx, evm.Context.BlockNumber); err != nil {
+			return nil, 0, false, err
+		}
+		// The native state has no snapshot to revert to, but nothing to discard either:
+		// a transaction the chain did not charge fails before buying its gas.
+		if _, native := vm.NativeState(statedb); !native {
+			statedb.RevertToSnapshot(0)
+		}
+		tracingStateDB = state.NewHookedState(statedb, tracer.Hooks)
+		if tracer.OnTxStart != nil {
+			tracer.OnTxStart(evm.GetVMContext(), tx, message.From)
+		}
+	}
+	gasUsed, ended := EndFailedTx(tracer.Hooks, tracingStateDB, tx, message, txctx, txErr, charged)
+	return tracer, gasUsed, ended, nil
+}
+
+// newTracer creates the tracer that config describes for the transaction of txctx, in
+// block number. The default tracer is the struct logger.
+func (api *API) newTracer(config *TraceConfig, txctx *Context, number *big.Int) (*Tracer, error) {
+	if config.Tracer == nil {
+		logger := logger.NewStructLogger(config.Config)
+		return &Tracer{
+			Hooks:     logger.Hooks(),
+			GetResult: logger.GetResult,
+			Stop:      logger.Stop,
+		}, nil
+	}
+	return DefaultDirectory.New(*config.Tracer, txctx, config.TracerConfig, api.backend.ChainConfigAtHeight(number.Int64()))
 }
 
 // endedTxError is the error of a trace that failed after its transaction ended, whether
@@ -287,17 +335,18 @@ func WithoutFailedTxEnd(hooks *tracing.Hooks) *tracing.Hooks {
 
 // EndFailedTx ends tx, whose state transition failed with err before execution, as a
 // failed transaction of its block: its top-level call fails with err, the sender's
-// nonce is bumped through statedb and tx is charged the returned gas. It returns false
-// and leaves tx untouched when tx is not part of a block, or its nonce is not the
-// sender's next one. hooks may be nil.
-func EndFailedTx(hooks *tracing.Hooks, statedb vm.StateDB, tx *types.Transaction, message *core.Message, txctx *Context, err error) (gasUsed uint64, ended bool) {
-	// Sei keeps a transaction that fails before execution in its block and bumps the
-	// sender's nonce, whatever the failure, provided the transaction used the sender's
-	// next nonce.
-	if txctx == nil || txctx.BlockHash == (common.Hash{}) || statedb.GetNonce(message.From) != message.Nonce {
+// nonce is bumped through statedb and tx is charged its gas limit if the chain charged
+// it, and nothing otherwise. A chain that did not charge tx discarded the changes it
+// made to it before the failure, so the caller discards them from statedb first. It
+// returns false and leaves tx untouched when tx is not part of a block, or its nonce is
+// not the sender's next one. hooks may be nil.
+func EndFailedTx(hooks *tracing.Hooks, statedb vm.StateDB, tx *types.Transaction, message *core.Message, txctx *Context, err error, charged bool) (gasUsed uint64, ended bool) {
+	if !EndsAsFailedTx(statedb, message, txctx) {
 		return 0, false
 	}
-	gasUsed = failedTxGasUsed(err, message)
+	if charged {
+		gasUsed = message.GasLimit
+	}
 	typ := vm.CALL
 	var to common.Address
 	if message.To != nil {
@@ -324,22 +373,11 @@ func EndFailedTx(hooks *tracing.Hooks, statedb vm.StateDB, tx *types.Transaction
 	return gasUsed, true
 }
 
-// failedTxGasUsed returns the gas charged to a block transaction whose state transition
-// failed with err: its gas limit when the failure followed the gas purchase, and zero
-// otherwise.
-func failedTxGasUsed(err error, message *core.Message) uint64 {
-	// Sei charges the fees before it executes a transaction and does not refund them
-	// when a later check fails. These are the checks that run after preCheck bought the
-	// gas, which left the sender's balance without crediting the coinbase.
-	for _, afterGasPurchase := range []error{
-		core.ErrIntrinsicGas,
-		core.ErrGasUintOverflow,
-		core.ErrFloorDataGas,
-		core.ErrInsufficientFundsForTransfer,
-	} {
-		if errors.Is(err, afterGasPurchase) {
-			return message.GasLimit
-		}
-	}
-	return 0
+// EndsAsFailedTx reports whether a transaction that failed before execution ends as a
+// failed transaction of its block on a chain that keeps those, as EndFailedTx ends it.
+func EndsAsFailedTx(statedb vm.StateDB, message *core.Message, txctx *Context) bool {
+	// Sei keeps a transaction that fails before execution in its block and bumps the
+	// sender's nonce, whatever the failure, provided the transaction used the sender's
+	// next nonce.
+	return txctx != nil && txctx.BlockHash != (common.Hash{}) && statedb.GetNonce(message.From) == message.Nonce
 }

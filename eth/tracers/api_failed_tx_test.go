@@ -24,11 +24,13 @@ import (
 	"math/big"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -48,6 +50,9 @@ var (
 	failedTxSender  = crypto.PubkeyToAddress(failedTxKey.PublicKey)
 	failedTxTo      = common.HexToAddress("0x00000000000000000000000000000000000a0001")
 	failedTxBalance = big.NewInt(params.Ether)
+	// failedTxCast holds funds of failedTxSender, which associating it moves to it.
+	failedTxCast        = common.HexToAddress("0x00000000000000000000000000000000000a0002")
+	failedTxCastBalance = big.NewInt(params.GWei)
 
 	// transferInput is ERC-20 transfer calldata, without the amount.
 	transferInput = append(common.FromHex("0xa9059cbb"), common.LeftPadBytes(failedTxTo.Bytes(), 32)...)
@@ -66,6 +71,9 @@ type replayBackend struct {
 	baseFee  *big.Int            // base fee of the replay, if set
 	config   *params.ChainConfig // post-merge chain config of the replay, if set
 	metadata bool                // whether blocks are traced through their metadata
+	charged  bool                // whether the chain charged the transactions that failed before execution
+	cast     common.Address      // address whose funds PrepareTx moves to failedTxSender, if set
+	runnable func(vm.StateDB)    // non-EVM transaction run after the first transaction of a block, if set
 }
 
 // seiStateDB hides the native state behind vm.SeiStateDB, as Sei's state is.
@@ -74,6 +82,10 @@ type seiStateDB struct {
 }
 
 func (b *replayBackend) KeepsFailedTxs() bool { return true }
+
+func (b *replayBackend) FailedTxCharged(context.Context, common.Hash, error) (bool, error) {
+	return b.charged, nil
+}
 
 func (b *replayBackend) ChainConfigAtHeight(height int64) *params.ChainConfig {
 	if b.config != nil {
@@ -87,9 +99,12 @@ func (b *replayBackend) BlockWithTraceMetadataByNumber(ctx context.Context, numb
 	if err != nil || block == nil || !b.metadata {
 		return block, nil, err
 	}
-	metadata := make([]tracersutils.TraceBlockMetadata, len(block.Transactions()))
-	for i := range metadata {
-		metadata[i] = tracersutils.TraceBlockMetadata{ShouldIncludeInTraceResult: true, IdxInEthBlock: i}
+	metadata := make([]tracersutils.TraceBlockMetadata, 0, len(block.Transactions())+1)
+	for i := range block.Transactions() {
+		metadata = append(metadata, tracersutils.TraceBlockMetadata{ShouldIncludeInTraceResult: true, IdxInEthBlock: i})
+		if i == 0 && b.runnable != nil {
+			metadata = append(metadata, tracersutils.TraceBlockMetadata{TraceRunnable: b.runnable})
+		}
 	}
 	return block, metadata, nil
 }
@@ -116,10 +131,18 @@ func (b *replayBackend) GetBlockContext(ctx context.Context, block *types.Block,
 }
 
 // PrepareTx starts every transaction on a fresh journal, so that snapshot 0 is the
-// state before the transaction, as it is in Sei's state.
+// state before the transaction, as it is in Sei's state. If cast is set, it then
+// associates failedTxSender in a transaction it sends, as Sei's ante handler does: the
+// funds at cast move to failedTxSender.
 func (b *replayBackend) PrepareTx(statedb vm.StateDB, tx *types.Transaction) error {
 	statedb.Finalise(params.Rules{IsEIP158: true})
 	statedb.Snapshot()
+	if from, _ := types.Sender(types.LatestSigner(params.TestChainConfig), tx); b.cast != (common.Address{}) && from == failedTxSender {
+		if funds := statedb.GetBalance(b.cast).Clone(); !funds.IsZero() {
+			statedb.SubBalance(b.cast, funds, tracing.BalanceChangeUnspecified)
+			statedb.AddBalance(failedTxSender, funds, tracing.BalanceChangeUnspecified)
+		}
+	}
 	return nil
 }
 
@@ -135,7 +158,7 @@ func (b *replayBackend) replayContext(vmctx vm.BlockContext) vm.BlockContext {
 
 // newReplayBackend creates a chain of one block, holding the transactions that txs
 // returns for the base fee of the block, signed by failedTxSender. The recipient and
-// the coinbase exist, as Sei's coinbase does.
+// the coinbase exist, as Sei's coinbase does, and failedTxCast holds funds.
 func newReplayBackend(t *testing.T, txs func(baseFee *big.Int) []types.TxData) (*replayBackend, *types.Block, []*types.Transaction) {
 	t.Helper()
 	genesis := &core.Genesis{
@@ -143,6 +166,7 @@ func newReplayBackend(t *testing.T, txs func(baseFee *big.Int) []types.TxData) (
 		Alloc: types.GenesisAlloc{
 			failedTxSender:   {Balance: failedTxBalance},
 			failedTxTo:       {Balance: common.Big1},
+			failedTxCast:     {Balance: failedTxCastBalance},
 			common.Address{}: {Balance: common.Big1},
 		},
 	}
@@ -259,6 +283,7 @@ func TestTraceTxBelowFloorDataGas(t *testing.T) {
 		return []types.TxData{transfer(0, baseFee, 22600, floorInput)}
 	})
 	backend.config = params.MergedTestChainConfig
+	backend.charged = true
 	tx := txs[0]
 	txErr := fmt.Sprintf("%v: have 22600, want 25000", core.ErrFloorDataGas)
 	input := hexutil.Encode(floorInput)
@@ -380,6 +405,102 @@ func TestTraceBlockTxResultFails(t *testing.T) {
 	require.Equal(t, txs[1].Hash(), results[1].TxHash)
 }
 
+// traceAssociatedFailedTx traces the first transaction of block, which fails before
+// execution after PrepareTx associated failedTxSender, with prestateTracer in diff mode,
+// on its own and within its block. It requires both traces to be want, and returns the
+// balances of failedTxSender and failedTxCast that the rest of the block sees.
+func traceAssociatedFailedTx(t *testing.T, backend *replayBackend, block *types.Block, txs []*types.Transaction, want string) (sender, cast *uint256.Int) {
+	t.Helper()
+	backend.metadata = true
+	backend.cast = failedTxCast
+	backend.runnable = func(statedb vm.StateDB) {
+		sender, cast = statedb.GetBalance(failedTxSender).Clone(), statedb.GetBalance(failedTxCast).Clone()
+	}
+	api := tracers.NewAPI(backend)
+	config := traceConfig("prestateTracer", `{"diffMode":true}`)
+
+	res, err := api.TraceTransaction(context.Background(), txs[0].Hash(), config)
+	require.NoError(t, err)
+	require.JSONEq(t, want, string(res.(json.RawMessage)))
+
+	results, err := api.TraceBlockByNumber(context.Background(), rpc.BlockNumber(block.NumberU64()), config)
+	require.NoError(t, err)
+	require.Len(t, results, len(txs))
+	have, err := json.Marshal(results[0].Result)
+	require.NoError(t, err)
+	require.JSONEq(t, want, string(have))
+	require.Empty(t, results[1].Error)
+	return sender, cast
+}
+
+// TestTraceBlockUnchargedFailedTx traces a block whose first transaction fails its fee
+// check after PrepareTx associated its sender. The chain discards the association along
+// with the failed fee check and only bumps the sender's nonce, so the transaction is
+// traced from the state before it, and the rest of the block sees the sender
+// unassociated.
+func TestTraceBlockUnchargedFailedTx(t *testing.T) {
+	backend, block, txs := newReplayBackend(t, func(baseFee *big.Int) []types.TxData {
+		return []types.TxData{
+			transfer(0, baseFee, 30000, transferInput),
+			transfer(1, new(big.Int).Mul(baseFee, common.Big2), params.TxGas, nil),
+		}
+	})
+	backend.baseFee = new(big.Int).Add(block.BaseFee(), common.Big1)
+	want := fmt.Sprintf(`{"post":{"%s":{"nonce":1}},"pre":{"%s":{"balance":"%s"}}}`,
+		lower(failedTxSender), lower(failedTxSender), hexutil.EncodeBig(failedTxBalance))
+
+	sender, cast := traceAssociatedFailedTx(t, backend, block, txs, want)
+	require.Equal(t, uint256.MustFromBig(failedTxBalance), sender, "the rest of the block sees the sender unassociated")
+	require.Equal(t, uint256.MustFromBig(failedTxCastBalance), cast)
+}
+
+// TestTraceBlockChargedFailedTx traces a block whose first transaction fails after the
+// chain charged it, and after PrepareTx associated its sender. The chain keeps the
+// association along with the charge, and so does the trace.
+func TestTraceBlockChargedFailedTx(t *testing.T) {
+	backend, block, txs := newReplayBackend(t, func(baseFee *big.Int) []types.TxData {
+		return []types.TxData{
+			transfer(0, baseFee, 22600, floorInput),
+			transfer(1, new(big.Int).Mul(baseFee, common.Big2), params.TxGas, nil),
+		}
+	})
+	backend.config = params.MergedTestChainConfig
+	backend.charged = true
+	associated := new(big.Int).Add(failedTxBalance, failedTxCastBalance)
+	charged := new(big.Int).Sub(associated, new(big.Int).Mul(big.NewInt(22600), block.BaseFee()))
+	want := fmt.Sprintf(`{"post":{"%s":{"balance":"%s","nonce":1}},"pre":{"%s":{"balance":"%s"}}}`,
+		lower(failedTxSender), hexutil.EncodeBig(charged), lower(failedTxSender), hexutil.EncodeBig(associated))
+
+	sender, cast := traceAssociatedFailedTx(t, backend, block, txs, want)
+	require.Equal(t, uint256.MustFromBig(charged), sender, "the rest of the block sees the sender associated and charged")
+	require.True(t, cast.IsZero())
+}
+
+// TestTraceUnchargedFailedTxTimeout checks that the tracer that reports a transaction
+// the chain did not charge stops once the trace has timed out, as the tracer of the
+// replay does.
+func TestTraceUnchargedFailedTxTimeout(t *testing.T) {
+	backend, block, txs := newReplayBackend(t, func(baseFee *big.Int) []types.TxData {
+		return []types.TxData{transfer(0, baseFee, 30000, transferInput)}
+	})
+	backend.baseFee = new(big.Int).Add(block.BaseFee(), common.Big1)
+	config := traceConfig(`{result: function() { for (;;) {} }, fault: function() {}}`, "")
+	timeout := "1ns"
+	config.Timeout = &timeout
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := tracers.NewAPI(backend).TraceTransaction(context.Background(), txs[0].Hash(), config)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.ErrorContains(t, err, "execution timeout")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the trace did not stop at its timeout")
+	}
+}
+
 // TestTraceCallBelowBaseFee checks that a call whose fee cap falls below the base fee
 // still reports the failure, as a call is not part of a block.
 func TestTraceCallBelowBaseFee(t *testing.T) {
@@ -438,22 +559,22 @@ func TestEndFailedTx(t *testing.T) {
 	message := &core.Message{From: failedTxSender, To: &failedTxTo, Nonce: 0, GasLimit: 22600, Value: uint256.NewInt(1000), Data: floorInput}
 	inBlock := &tracers.Context{BlockHash: common.Hash{1}, BlockNumber: common.Big1, TxHash: tx.Hash()}
 
-	_, ended := tracers.EndFailedTx(nil, statedb, tx, message, &tracers.Context{}, core.ErrFloorDataGas)
+	_, ended := tracers.EndFailedTx(nil, statedb, tx, message, &tracers.Context{}, core.ErrFloorDataGas, true)
 	require.False(t, ended, "a call is not part of a block")
 	stale := *message
 	stale.Nonce = 1
-	_, ended = tracers.EndFailedTx(nil, statedb, tx, &stale, inBlock, core.ErrFloorDataGas)
+	_, ended = tracers.EndFailedTx(nil, statedb, tx, &stale, inBlock, core.ErrFloorDataGas, true)
 	require.False(t, ended, "the chain does not bump a nonce that is not the next one")
 	require.Zero(t, statedb.GetNonce(failedTxSender))
 
-	gasUsed, ended := tracers.EndFailedTx(nil, statedb, tx, message, inBlock, fmt.Errorf("%w: have 22600, want 25000", core.ErrFloorDataGas))
+	gasUsed, ended := tracers.EndFailedTx(nil, statedb, tx, message, inBlock, fmt.Errorf("%w: have 22600, want 25000", core.ErrFloorDataGas), true)
 	require.True(t, ended)
-	require.Equal(t, uint64(22600), gasUsed, "failing after the gas purchase is charged the gas limit")
+	require.Equal(t, uint64(22600), gasUsed, "a transaction the chain charged is charged its gas limit")
 	require.Equal(t, uint64(1), statedb.GetNonce(failedTxSender))
 
 	message.Nonce = 1
-	gasUsed, ended = tracers.EndFailedTx(nil, statedb, tx, message, inBlock, fmt.Errorf("%w: address %v", core.ErrFeeCapTooLow, failedTxSender))
+	gasUsed, ended = tracers.EndFailedTx(nil, statedb, tx, message, inBlock, fmt.Errorf("%w: address %v", core.ErrFeeCapTooLow, failedTxSender), false)
 	require.True(t, ended)
-	require.Zero(t, gasUsed, "failing before the gas purchase is not charged")
+	require.Zero(t, gasUsed, "a transaction the chain did not charge is charged nothing")
 	require.Equal(t, uint64(2), statedb.GetNonce(failedTxSender))
 }

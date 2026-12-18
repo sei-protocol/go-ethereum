@@ -1042,19 +1042,8 @@ func (api *API) traceTx(ctx context.Context, tx *types.Transaction, message *cor
 	if config == nil {
 		config = &TraceConfig{}
 	}
-	// Default tracer is the struct logger
-	if config.Tracer == nil {
-		logger := logger.NewStructLogger(config.Config)
-		tracer = &Tracer{
-			Hooks:     logger.Hooks(),
-			GetResult: logger.GetResult,
-			Stop:      logger.Stop,
-		}
-	} else {
-		tracer, err = DefaultDirectory.New(*config.Tracer, txctx, config.TracerConfig, api.backend.ChainConfigAtHeight(vmctx.BlockNumber.Int64()))
-		if err != nil {
-			return nil, err
-		}
+	if tracer, err = api.newTracer(config, txctx, vmctx.BlockNumber); err != nil {
+		return nil, err
 	}
 	tracingStateDB := state.NewHookedState(statedb, tracer.Hooks)
 	evm := api.newEVM(vmctx, tracingStateDB, vmctx.BlockNumber.Int64(), vm.Config{Tracer: WithoutFailedTxEnd(tracer.Hooks), NoBaseFee: true})
@@ -1091,10 +1080,21 @@ func (api *API) traceTx(ctx context.Context, tx *types.Transaction, message *cor
 	}
 	_, _, err = core.ApplyTransactionWithEVM(ctx, message, core.NewGasPool(message.GasLimit), statedb, vmctx.BlockNumber, txctx.BlockHash, vmctx.Time, tx, evm)
 	if err != nil {
-		var gasUsed uint64
-		gasUsed, ended = api.endFailedTx(tracer.Hooks, tracingStateDB, tx, message, txctx, err)
-		if !ended {
+		reporter, gasUsed, ok, endErr := api.endFailedTx(ctx, tracer, tracingStateDB, statedb, evm, tx, message, txctx, config, err)
+		if endErr != nil {
+			return nil, endErr
+		}
+		if !ok {
 			return errorTrace(err, tx, message, txctx, vmctx, config)
+		}
+		ended = true
+		if reporter != tracer {
+			tracerMtx.Lock()
+			if errors.Is(deadlineCtx.Err(), context.DeadlineExceeded) {
+				reporter.Stop(errExecutionTimeout)
+			}
+			tracer = reporter
+			tracerMtx.Unlock()
 		}
 		// The call tracers keep reporting the frame they report for any failure before
 		// execution, rather than the one they built from the ended transaction, which is
