@@ -401,9 +401,10 @@ func (l *StructLogger) GetResult() (json.RawMessage, error) {
 	})
 }
 
-// Stop terminates execution of the tracer at the first opportune moment.
+// Stop terminates execution of the tracer at the first opportune moment. GetResult
+// returns the error of the first call.
 func (l *StructLogger) Stop(err error) {
-	l.reason.Store(&err)
+	l.reason.CompareAndSwap(nil, &err)
 	l.interrupt.Store(true)
 }
 

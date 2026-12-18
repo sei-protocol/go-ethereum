@@ -108,12 +108,20 @@ var loopCode = []byte{byte(vm.JUMPDEST), byte(vm.PUSH1), 0x0, byte(vm.JUMP)}
 // logger's result.
 func runStructLogger(t *testing.T, cfg *Config, code []byte, gas uint64) (*ExecutionResult, error) {
 	t.Helper()
+	return runStructLoggerThen(t, cfg, code, gas, func(*StructLogger) {})
+}
+
+// runStructLoggerThen runs code like runStructLogger, calling after on the logger once the
+// execution ends and before reading its result.
+func runStructLoggerThen(t *testing.T, cfg *Config, code []byte, gas uint64, after func(*StructLogger)) (*ExecutionResult, error) {
+	t.Helper()
 	logger := NewStructLogger(cfg)
 	evm := vm.NewEVM(vm.BlockContext{}, &dummyStatedb{}, params.TestChainConfig, vm.Config{Tracer: logger.Hooks()})
 	contract := vm.NewContract(common.Address{}, common.Address{}, new(uint256.Int), vm.NewGasBudget(gas, 0), nil)
 	contract.Code = code
 	logger.OnTxStart(evm.GetVMContext(), nil, common.Address{})
 	_, _ = evm.Run(contract, nil, false)
+	after(logger)
 	raw, err := logger.GetResult()
 	if err != nil {
 		return nil, err
@@ -141,6 +149,15 @@ func TestStructLoggerLimit(t *testing.T) {
 	})
 	t.Run("fails past the limit with FailOnLimit", func(t *testing.T) {
 		_, err := runStructLogger(t, &Config{Limit: 1000, FailOnLimit: true}, loopCode, 10000)
+		if !errors.Is(err, ErrTraceLimitExceeded) {
+			t.Fatalf("unexpected result error: have %v, want %v", err, ErrTraceLimitExceeded)
+		}
+	})
+	t.Run("keeps the limit failure when a timeout follows it", func(t *testing.T) {
+		timeout := errors.New("execution timeout")
+		_, err := runStructLoggerThen(t, &Config{Limit: 1000, FailOnLimit: true}, loopCode, 10000, func(l *StructLogger) {
+			l.Stop(timeout)
+		})
 		if !errors.Is(err, ErrTraceLimitExceeded) {
 			t.Fatalf("unexpected result error: have %v, want %v", err, ErrTraceLimitExceeded)
 		}
