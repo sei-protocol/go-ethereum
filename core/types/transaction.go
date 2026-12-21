@@ -393,6 +393,14 @@ func (tx *Transaction) EffectiveGasTip(baseFee *big.Int) (*big.Int, error) {
 	return dst.ToBig(), err
 }
 
+// EffectiveGasTipUint256 returns the effective miner gas tip without allocating.
+// A nil base fee returns the tip cap. On error, the returned value is undefined.
+func (tx *Transaction) EffectiveGasTipUint256(baseFee *uint256.Int) (uint256.Int, error) {
+	var tip uint256.Int
+	err := tx.calcEffectiveGasTip(&tip, baseFee)
+	return tip, err
+}
+
 // calcEffectiveGasTip calculates the effective gas tip of the transaction and
 // saves the result to dst. On error, dst is undefined.
 func (tx *Transaction) calcEffectiveGasTip(dst *uint256.Int, baseFee *uint256.Int) error {

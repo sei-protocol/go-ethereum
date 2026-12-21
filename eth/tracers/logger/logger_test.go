@@ -101,6 +101,89 @@ func TestStructLoggerStopRace(t *testing.T) {
 	wg.Wait()
 }
 
+// loopCode is JUMPDEST; PUSH1 0; JUMP, which loops until it runs out of gas.
+var loopCode = []byte{byte(vm.JUMPDEST), byte(vm.PUSH1), 0x0, byte(vm.JUMP)}
+
+// runStructLogger runs code with gas under a struct logger configured by cfg, and returns the
+// logger's result.
+func runStructLogger(t *testing.T, cfg *Config, code []byte, gas uint64) (*ExecutionResult, error) {
+	t.Helper()
+	return runStructLoggerThen(t, cfg, code, gas, func(*StructLogger) {})
+}
+
+// runStructLoggerThen runs code like runStructLogger, calling after on the logger once the
+// execution ends and before reading its result.
+func runStructLoggerThen(t *testing.T, cfg *Config, code []byte, gas uint64, after func(*StructLogger)) (*ExecutionResult, error) {
+	t.Helper()
+	logger := NewStructLogger(cfg)
+	evm := vm.NewEVM(vm.BlockContext{}, &dummyStatedb{}, params.TestChainConfig, vm.Config{Tracer: logger.Hooks()})
+	contract := vm.NewContract(common.Address{}, common.Address{}, new(uint256.Int), vm.NewGasBudget(gas, 0), nil)
+	contract.Code = code
+	logger.OnTxStart(evm.GetVMContext(), nil, common.Address{})
+	_, _ = evm.Run(contract, nil, false)
+	after(logger)
+	raw, err := logger.GetResult()
+	if err != nil {
+		return nil, err
+	}
+	var result ExecutionResult
+	if err := json.Unmarshal(raw, &result); err != nil {
+		t.Fatal(err)
+	}
+	return &result, nil
+}
+
+func TestStructLoggerLimit(t *testing.T) {
+	full, err := runStructLogger(t, nil, loopCode, 10000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("truncates at the limit", func(t *testing.T) {
+		result, err := runStructLogger(t, &Config{Limit: 1000}, loopCode, 10000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(result.StructLogs) == 0 || len(result.StructLogs) >= len(full.StructLogs) {
+			t.Fatalf("have %d struct logs, want between 1 and %d", len(result.StructLogs), len(full.StructLogs)-1)
+		}
+	})
+	t.Run("fails past the limit with FailOnLimit", func(t *testing.T) {
+		_, err := runStructLogger(t, &Config{Limit: 1000, FailOnLimit: true}, loopCode, 10000)
+		if !errors.Is(err, ErrTraceLimitExceeded) {
+			t.Fatalf("unexpected result error: have %v, want %v", err, ErrTraceLimitExceeded)
+		}
+	})
+	t.Run("keeps the limit failure when a timeout follows it", func(t *testing.T) {
+		timeout := errors.New("execution timeout")
+		_, err := runStructLoggerThen(t, &Config{Limit: 1000, FailOnLimit: true}, loopCode, 10000, func(l *StructLogger) {
+			l.Stop(timeout)
+		})
+		if !errors.Is(err, ErrTraceLimitExceeded) {
+			t.Fatalf("unexpected result error: have %v, want %v", err, ErrTraceLimitExceeded)
+		}
+	})
+	t.Run("succeeds within the limit with FailOnLimit", func(t *testing.T) {
+		result, err := runStructLogger(t, &Config{Limit: 1 << 20, FailOnLimit: true}, loopCode, 10000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(result.StructLogs) != len(full.StructLogs) {
+			t.Fatalf("have %d struct logs, want %d", len(result.StructLogs), len(full.StructLogs))
+		}
+	})
+}
+
+// Tests that a trace request cannot set FailOnLimit.
+func TestFailOnLimitIsNotDecoded(t *testing.T) {
+	var cfg Config
+	if err := json.Unmarshal([]byte(`{"limit": 10, "failOnLimit": true}`), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.FailOnLimit || cfg.Limit != 10 {
+		t.Fatalf("have %+v, want Limit 10 and FailOnLimit unset", cfg)
+	}
+}
+
 // Tests that blank fields don't appear in logs when JSON marshalled, to reduce
 // logs bloat and confusion. See https://github.com/ethereum/go-ethereum/issues/24487
 func TestStructLogMarshalingOmitEmpty(t *testing.T) {

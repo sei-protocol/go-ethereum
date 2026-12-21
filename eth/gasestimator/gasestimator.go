@@ -43,6 +43,7 @@ type Options struct {
 	State  vm.SeiStateDB       // Pre-state on top of which to estimate the gas
 
 	BlobBaseFee *big.Int // BlobBaseFee optionally overrides the blob base fee in the execution context.
+	SeiTimeNano uint64   // Block time in Unix nanoseconds, for Sei precompiles
 
 	CustomPrecompiles map[common.Address]vm.CustomPrecompiledContract // Sei chain-specific precompiles
 
@@ -245,6 +246,7 @@ func run(ctx context.Context, call *core.Message, opts *Options) (*core.Executio
 	if opts.BlobBaseFee != nil {
 		evmContext.BlobBaseFee = new(big.Int).Set(opts.BlobBaseFee)
 	}
+	evmContext.SeiTimeNano = opts.SeiTimeNano
 	// Lower the basefee to 0 to avoid breaking EVM
 	// invariants (basefee < feecap).
 	if call.GasPrice.Sign() == 0 {
