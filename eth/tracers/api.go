@@ -1080,14 +1080,13 @@ func (api *API) traceTx(ctx context.Context, tx *types.Transaction, message *cor
 	}
 	_, _, err = core.ApplyTransactionWithEVM(ctx, message, core.NewGasPool(message.GasLimit), statedb, vmctx.BlockNumber, txctx.BlockHash, vmctx.Time, tx, evm)
 	if err != nil {
-		reporter, gasUsed, ok, endErr := api.endFailedTx(ctx, tracer, tracingStateDB, statedb, evm, tx, message, txctx, config, err)
+		reporter, gasUsed, endErr := api.endFailedTx(ctx, tracer, tracingStateDB, statedb, evm, tx, message, txctx, config, err, &ended)
 		if endErr != nil {
 			return nil, endErr
 		}
-		if !ok {
+		if !ended {
 			return errorTrace(err, tx, message, txctx, vmctx, config)
 		}
-		ended = true
 		if reporter != tracer {
 			tracerMtx.Lock()
 			if errors.Is(deadlineCtx.Err(), context.DeadlineExceeded) {

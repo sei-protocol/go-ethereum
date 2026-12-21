@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"strings"
@@ -68,12 +69,13 @@ var (
 // as the transactions of a Sei block can. Like Sei's, its state is not the native one.
 type replayBackend struct {
 	*tracers.TestBackend
-	baseFee  *big.Int            // base fee of the replay, if set
-	config   *params.ChainConfig // post-merge chain config of the replay, if set
-	metadata bool                // whether blocks are traced through their metadata
-	charged  bool                // whether the chain charged the transactions that failed before execution
-	cast     common.Address      // address whose funds PrepareTx moves to failedTxSender, if set
-	runnable func(vm.StateDB)    // non-EVM transaction run after the first transaction of a block, if set
+	baseFee   *big.Int            // base fee of the replay, if set
+	config    *params.ChainConfig // post-merge chain config of the replay, if set
+	metadata  bool                // whether blocks are traced through their metadata
+	charged   bool                // whether the chain charged the transactions that failed before execution
+	chargeErr error               // error FailedTxCharged returns, if set
+	cast      common.Address      // address whose funds PrepareTx moves to failedTxSender, if set
+	runnable  func(vm.StateDB)    // non-EVM transaction run after the first transaction of a block, if set
 }
 
 // seiStateDB hides the native state behind vm.SeiStateDB, as Sei's state is.
@@ -84,7 +86,7 @@ type seiStateDB struct {
 func (b *replayBackend) KeepsFailedTxs() bool { return true }
 
 func (b *replayBackend) FailedTxCharged(context.Context, common.Hash, error) (bool, error) {
-	return b.charged, nil
+	return b.charged, b.chargeErr
 }
 
 func (b *replayBackend) ChainConfigAtHeight(height int64) *params.ChainConfig {
@@ -474,6 +476,52 @@ func TestTraceBlockChargedFailedTx(t *testing.T) {
 	sender, cast := traceAssociatedFailedTx(t, backend, block, txs, want)
 	require.Equal(t, uint256.MustFromBig(charged), sender, "the rest of the block sees the sender associated and charged")
 	require.True(t, cast.IsZero())
+}
+
+// TestTraceBlockFailedTxTracerPanics traces a block whose tracer panics when a transaction
+// that fails its fee check ends, after the trace discarded the changes the chain did not
+// keep. The failed transaction still ends, so the next transaction of the same sender
+// starts from the nonce it bumped.
+func TestTraceBlockFailedTxTracerPanics(t *testing.T) {
+	tracers.DefaultDirectory.Register("failedTxEndPanicTracer", func(*tracers.Context, json.RawMessage, *params.ChainConfig) (*tracers.Tracer, error) {
+		return &tracers.Tracer{
+			Hooks: &tracing.Hooks{OnTxEnd: func(receipt *types.Receipt, err error) {
+				if receipt != nil && receipt.Status == types.ReceiptStatusFailed {
+					panic("tracer failed")
+				}
+			}},
+			GetResult: func() (json.RawMessage, error) { return json.RawMessage(`{}`), nil },
+			Stop:      func(error) {},
+		}, nil
+	}, false)
+	backend, block, txs := newReplayBackend(t, func(baseFee *big.Int) []types.TxData {
+		return []types.TxData{
+			transfer(0, baseFee, 30000, transferInput),
+			transfer(1, new(big.Int).Mul(baseFee, common.Big2), params.TxGas, nil),
+		}
+	})
+	backend.baseFee = new(big.Int).Add(block.BaseFee(), common.Big1)
+	backend.metadata = true
+
+	results, err := tracers.NewAPI(backend).TraceBlockByNumber(context.Background(), rpc.BlockNumber(block.NumberU64()), traceConfig("failedTxEndPanicTracer", ""))
+	require.NoError(t, err)
+	require.Len(t, results, len(txs))
+	require.Contains(t, results[0].Error, "tracer failed")
+	require.Empty(t, results[1].Error, "transaction 1 starts from the nonce transaction 0 bumped")
+}
+
+// TestTraceTxExecutedOnChain checks that the trace of a block transaction whose replay
+// fails before execution reports the error of the backend, which finds that the chain
+// executed the transaction, rather than a failure the chain did not see.
+func TestTraceTxExecutedOnChain(t *testing.T) {
+	backend, block, txs := newReplayBackend(t, func(baseFee *big.Int) []types.TxData {
+		return []types.TxData{transfer(0, baseFee, 30000, transferInput)}
+	})
+	backend.baseFee = new(big.Int).Add(block.BaseFee(), common.Big1)
+	backend.chargeErr = errors.New("the chain executed the transaction")
+
+	_, err := tracers.NewAPI(backend).TraceTransaction(context.Background(), txs[0].Hash(), traceConfig("prestateTracer", ""))
+	require.ErrorIs(t, err, backend.chargeErr)
 }
 
 // TestTraceUnchargedFailedTxTimeout checks that the tracer that reports a transaction
