@@ -18,6 +18,7 @@ package native_test
 
 import (
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -439,4 +440,29 @@ func TestKeccak256PreimageTracerLargeData(t *testing.T) {
 	require.Len(t, hashes, 1)
 	require.Contains(t, hashes, expectedHash)
 	require.Equal(t, hexutil.Bytes(largeData), hashes[expectedHash])
+}
+
+func TestKeccak256PreimageTracerStop(t *testing.T) {
+	tracer, err := tracers.DefaultDirectory.New("keccak256PreimageTracer", &tracers.Context{}, nil, params.MainnetChainConfig)
+	require.NoError(t, err)
+	// The trace timeout path in eth/tracers/api.go calls Stop unconditionally.
+	require.NotNil(t, tracer.Stop)
+
+	stopErr := errors.New("execution timeout")
+	tracer.Stop(stopErr)
+
+	data := []byte("hello")
+	var memory [32]byte
+	copy(memory[:], data)
+	scope := &mockOpContext{
+		memory: memory[:],
+		stack:  []uint256.Int{*uint256.NewInt(uint64(len(data))), *uint256.NewInt(0)},
+	}
+	tracer.OnOpcode(0, byte(vm.KECCAK256), 0, 0, scope, nil, 0, nil)
+
+	res, err := tracer.GetResult()
+	require.ErrorIs(t, err, stopErr)
+	var hashes map[common.Hash]hexutil.Bytes
+	require.NoError(t, json.Unmarshal(res, &hashes))
+	require.Empty(t, hashes)
 }
