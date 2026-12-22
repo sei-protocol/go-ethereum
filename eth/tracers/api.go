@@ -94,11 +94,26 @@ type Backend interface {
 // API is the collection of tracing APIs exposed over the private debugging endpoint.
 type API struct {
 	backend Backend
+	// traceOutputBytes bounds the bytes the tracers of one trace request may record;
+	// zero leaves them unbounded.
+	traceOutputBytes int64
 }
 
 // NewAPI creates a new API definition for the tracing methods of the Ethereum service.
 func NewAPI(backend Backend) *API {
 	return &API{backend: backend}
+}
+
+// SetTraceOutputBytes bounds the bytes the tracers of one trace request may record, across the
+// transactions of a block trace and across the children of a muxTracer. A trace that passes it
+// fails with ErrOutputBudgetExceeded. Zero, the default, leaves tracer output unbounded.
+func (api *API) SetTraceOutputBytes(maxBytes int64) {
+	api.traceOutputBytes = maxBytes
+}
+
+// newOutputBudget returns the budget one trace request's tracers share.
+func (api *API) newOutputBudget() *OutputBudget {
+	return NewOutputBudget(api.traceOutputBytes)
 }
 
 // chainContext constructs the context reader which is used by the evm for reading
@@ -265,6 +280,7 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 					blockCtx = core.NewEVMBlockContext(task.block.Header(), api.chainContext(ctx), nil)
 				)
 				// Trace all the transactions contained within
+				budget := api.newOutputBudget()
 				for i, tx := range task.block.Transactions() {
 					msg, _ := core.TransactionToMessage(tx, signer, task.block.BaseFee())
 					txctx := &Context{
@@ -272,6 +288,7 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 						BlockNumber: task.block.Number(),
 						TxIndex:     i,
 						TxHash:      tx.Hash(),
+						Budget:      budget,
 					}
 					res, err := api.traceTx(ctx, tx, msg, txctx, blockCtx, task.statedb, config, nil)
 					if err != nil {
@@ -610,6 +627,7 @@ func (api *API) traceBlock(ctx context.Context, block *types.Block, metadata []t
 		signer    = types.MakeSigner(api.backend.ChainConfig(), block.Number(), block.Time())
 		results   = make([]*txTraceResult, len(txs))
 	)
+	budget := api.newOutputBudget()
 	for i, tx := range txs {
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("trace aborted at tx %d/%d: %w", i+1, len(txs), err)
@@ -621,6 +639,7 @@ func (api *API) traceBlock(ctx context.Context, block *types.Block, metadata []t
 			BlockNumber: block.Number(),
 			TxIndex:     i,
 			TxHash:      tx.Hash(),
+			Budget:      budget,
 		}
 		res, err := api.traceTx(ctx, tx, msg, txctx, blockCtx, statedb, config, nil)
 		if err != nil {
@@ -643,6 +662,8 @@ func (api *API) traceBlockParallel(ctx context.Context, block *types.Block, stat
 		signer    = types.MakeSigner(api.backend.ChainConfig(), block.Number(), block.Time())
 		results   = make([]*txTraceResult, len(txs))
 		pend      sync.WaitGroup
+		// Shared by the workers, so the budget bounds the block trace rather than each worker.
+		budget = api.newOutputBudget()
 	)
 	threads := runtime.NumCPU()
 	if threads > len(txs) {
@@ -661,6 +682,7 @@ func (api *API) traceBlockParallel(ctx context.Context, block *types.Block, stat
 					BlockNumber: block.Number(),
 					TxIndex:     task.index,
 					TxHash:      txs[task.index].Hash(),
+					Budget:      budget,
 				}
 				// Reconstruct the block context for each transaction
 				// as the GetHash function of BlockContext is not safe for
@@ -1032,6 +1054,10 @@ func (api *API) traceTx(ctx context.Context, tx *types.Transaction, message *cor
 	}()
 	if config == nil {
 		config = &TraceConfig{}
+	}
+	// A block trace sets one budget for every transaction it traces; a trace of its own gets one.
+	if txctx.Budget == nil {
+		txctx.Budget = api.newOutputBudget()
 	}
 	// Default tracer is the struct logger
 	if config.Tracer == nil {

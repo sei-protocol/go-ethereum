@@ -32,6 +32,10 @@ type Context struct {
 	BlockNumber *big.Int    // Number of the block the tx is contained within (zero if dangling tx or call)
 	TxIndex     int         // Index of the transaction within a block (zero if dangling tx or call)
 	TxHash      common.Hash // Hash of the transaction being traced (zero if dangling call)
+
+	// Budget bounds the bytes the tracers built with this context may record; nil leaves them
+	// unbounded. Only the node sets it, so a trace request cannot raise or clear it.
+	Budget *OutputBudget
 }
 
 // Tracer represents the set of methods that must be exposed by a tracer
@@ -83,6 +87,17 @@ func (d *directory) New(name string, ctx *Context, cfg json.RawMessage, chainCon
 	if len(cfg) == 0 {
 		cfg = json.RawMessage("{}")
 	}
+	tracer, err := d.build(name, ctx, cfg, chainConfig)
+	if err != nil {
+		return nil, err
+	}
+	// Every tracer is built here, the ones a muxTracer builds for its children included, so
+	// charging the context's budget here charges a mux once per child.
+	return withBudget(tracer, ctx.budget()), nil
+}
+
+// build returns a new instance of the tracer name refers to, falling back to the JS evaluator.
+func (d *directory) build(name string, ctx *Context, cfg json.RawMessage, chainConfig *params.ChainConfig) (*Tracer, error) {
 	if elem, ok := d.elems[name]; ok {
 		return elem.ctor(ctx, cfg, chainConfig)
 	}
