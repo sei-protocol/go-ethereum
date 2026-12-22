@@ -103,6 +103,8 @@ func (api *API) traceBlockWithMetadata(ctx context.Context, block *types.Block, 
 		signer    = types.MakeSigner(api.backend.ChainConfig(), block.Number(), block.Time())
 		results   = make([]*TxTraceResult, len(txs))
 	)
+	// One budget for the whole block trace, so it bounds the call rather than each transaction.
+	budget := api.newOutputBudget()
 	for i, md := range metadata {
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("trace aborted at metadata entry %d/%d: %w", i+1, len(metadata), err)
@@ -126,6 +128,7 @@ func (api *API) traceBlockWithMetadata(ctx context.Context, block *types.Block, 
 			BlockNumber: block.Number(),
 			TxIndex:     idx,
 			TxHash:      tx.Hash(),
+			Budget:      budget,
 		}
 		res, err := api.traceTx(ctx, tx, msg, txctx, blockCtx, statedb, config, nil)
 		if err != nil {
