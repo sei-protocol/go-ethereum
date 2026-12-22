@@ -579,6 +579,51 @@ func TestTraceTxExecutedOnChain(t *testing.T) {
 	require.ErrorIs(t, err, backend.chargeErr)
 }
 
+// TestTraceBlockTxExecutedOnChain traces a block in which the replay of a transaction fails
+// before execution although the chain executed it. The state no longer follows the chain
+// from there, so the trace keeps the results up to that transaction and reports the cause
+// for each one after it, rather than tracing it from a state the chain never had.
+func TestTraceBlockTxExecutedOnChain(t *testing.T) {
+	backend, block, txs := newReplayBackend(t, func(baseFee *big.Int) []types.TxData {
+		feeCap := new(big.Int).Mul(baseFee, common.Big2)
+		return []types.TxData{
+			transfer(0, feeCap, params.TxGas, nil),
+			transfer(1, baseFee, 30000, transferInput),
+			transfer(2, feeCap, params.TxGas, nil),
+			transfer(3, feeCap, params.TxGas, nil),
+		}
+	})
+	backend.baseFee = new(big.Int).Add(block.BaseFee(), common.Big1)
+	backend.chargeErr = errors.New("the chain executed the transaction")
+	api := tracers.NewAPI(backend)
+
+	for _, metadata := range []bool{true, false} {
+		for name, config := range map[string]*tracers.TraceConfig{
+			"structLogger": nil,
+			"callTracer":   traceConfig("callTracer", ""),
+			"js":           traceConfig(jsTracer, ""),
+		} {
+			t.Run(fmt.Sprintf("%s metadata=%v", name, metadata), func(t *testing.T) {
+				backend.metadata = metadata
+				results, err := api.TraceBlockByNumber(context.Background(), rpc.BlockNumber(block.NumberU64()), config)
+				require.NoError(t, err)
+				require.Len(t, results, len(txs))
+				for i, result := range results {
+					require.Equal(t, txs[i].Hash(), result.TxHash)
+				}
+				require.Empty(t, results[0].Error)
+				require.NotNil(t, results[0].Result)
+				require.Equal(t, backend.chargeErr.Error(), results[1].Error)
+				for _, result := range results[2:] {
+					require.Nil(t, result.Result)
+					require.Contains(t, result.Error, txs[1].Hash().Hex())
+					require.Contains(t, result.Error, backend.chargeErr.Error())
+				}
+			})
+		}
+	}
+}
+
 // TestTraceUnchargedFailedTxTimeout checks that the tracer that reports a transaction
 // the chain did not charge stops once the trace has timed out, as the tracer of the
 // replay does.

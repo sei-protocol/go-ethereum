@@ -112,13 +112,16 @@ func inOrderMetadata(block *types.Block) []tracersutils.TraceBlockMetadata {
 // traceBlockWithMetadata traces the transactions of block as described by
 // metadata. Entries flagged ShouldIncludeInTraceResult trace the transaction at
 // IdxInEthBlock; the others run their TraceRunnable, so that transactions which
-// are not part of the EVM block still update the state.
+// are not part of the EVM block still update the state. The transactions after one
+// that fails with an unknownTxError report that error instead of a trace, as the
+// state they start from is unknown.
 func (api *API) traceBlockWithMetadata(ctx context.Context, block *types.Block, metadata []tracersutils.TraceBlockMetadata, blockCtx vm.BlockContext, statedb vm.SeiStateDB, config *TraceConfig) ([]*TxTraceResult, error) {
 	var (
-		txs       = block.Transactions()
-		blockHash = block.Hash()
-		signer    = types.MakeSigner(api.backend.ChainConfig(), block.Number(), block.Time())
-		results   = make([]*TxTraceResult, len(txs))
+		txs          = block.Transactions()
+		blockHash    = block.Hash()
+		signer       = types.MakeSigner(api.backend.ChainConfig(), block.Number(), block.Time())
+		results      = make([]*TxTraceResult, len(txs))
+		stateUnknown error // set once statedb no longer follows the chain
 	)
 	for i, md := range metadata {
 		if err := ctx.Err(); err != nil {
@@ -127,7 +130,7 @@ func (api *API) traceBlockWithMetadata(ctx context.Context, block *types.Block, 
 		if !md.ShouldIncludeInTraceResult {
 			// Not included in the result, but still needs to be run because it
 			// may affect the cumulative state.
-			if md.TraceRunnable != nil {
+			if md.TraceRunnable != nil && stateUnknown == nil {
 				md.TraceRunnable(statedb)
 			}
 			continue
@@ -137,6 +140,10 @@ func (api *API) traceBlockWithMetadata(ctx context.Context, block *types.Block, 
 			return nil, fmt.Errorf("trace metadata entry %d references transaction %d, block has %d", i, idx, len(txs))
 		}
 		tx := txs[idx]
+		if stateUnknown != nil {
+			results[idx] = &TxTraceResult{TxHash: tx.Hash(), Error: stateUnknown.Error()}
+			continue
+		}
 		msg, _ := core.TransactionToMessage(tx, signer, block.BaseFee())
 		txctx := &Context{
 			BlockHash:   blockHash,
@@ -147,6 +154,10 @@ func (api *API) traceBlockWithMetadata(ctx context.Context, block *types.Block, 
 		res, err := api.traceTx(ctx, tx, msg, txctx, blockCtx, statedb, config, nil)
 		if err != nil {
 			results[idx] = &TxTraceResult{TxHash: tx.Hash(), Error: err.Error()}
+			if errors.As(err, new(unknownTxError)) {
+				stateUnknown = fmt.Errorf("not traced, as the state after transaction %s is unknown: %w", tx.Hash().Hex(), err)
+				continue
+			}
 			// Discard the partial changes of the failed transaction. A transaction
 			// that ended has none, whether it executed or EndFailedTx ended it: later
 			// transactions rely on its changes, such as the nonce of its sender. The
@@ -268,7 +279,8 @@ type FailedTxBackend interface {
 	// kept the changes it made to such a transaction before the failure, those PrepareTx
 	// replays among them, only if it charged it; otherwise it discarded them and only
 	// bumped the nonce of its sender. It returns an error if the chain executed the
-	// transaction, which the trace of the transaction then reports.
+	// transaction, or if it cannot tell. The trace of the transaction then reports the
+	// error, and so do those of the transactions after it in its block.
 	FailedTxCharged(ctx context.Context, txHash common.Hash, err error) (bool, error)
 }
 
@@ -293,7 +305,7 @@ func (api *API) endFailedTx(ctx context.Context, tracer *Tracer, tracingStateDB 
 	}
 	charged, err := backend.FailedTxCharged(ctx, txctx.TxHash, txErr)
 	if err != nil {
-		return tracer, 0, err
+		return tracer, 0, unknownTxError{err}
 	}
 	if !charged {
 		if tracer, err = api.newTracer(config, txctx, evm.Context.BlockNumber); err != nil {
@@ -337,6 +349,16 @@ type endedTxError struct {
 }
 
 func (e endedTxError) Unwrap() error {
+	return e.error
+}
+
+// unknownTxError is the error of a trace whose transaction failed before execution
+// although the chain executed it, or may have. The state it left on the chain is unknown.
+type unknownTxError struct {
+	error
+}
+
+func (e unknownTxError) Unwrap() error {
 	return e.error
 }
 
