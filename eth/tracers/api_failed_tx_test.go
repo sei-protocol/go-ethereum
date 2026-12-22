@@ -710,21 +710,16 @@ func TestTraceBlockTxTimesOut(t *testing.T) {
 	}
 }
 
-// TestTraceUnchargedFailedTxTimeout checks that the tracer that reports a transaction
-// the chain did not charge stops once the trace has timed out, as the tracer of the
-// replay does.
-func TestTraceUnchargedFailedTxTimeout(t *testing.T) {
-	backend, block, txs := newReplayBackend(t, func(baseFee *big.Int) []types.TxData {
-		return []types.TxData{transfer(0, baseFee, 30000, transferInput)}
-	})
-	backend.baseFee = new(big.Int).Add(block.BaseFee(), common.Big1)
+// requireTraceTimesOut requires the trace of tx, with a JS tracer whose result never
+// returns, to stop at timeout.
+func requireTraceTimesOut(t *testing.T, backend tracers.Backend, tx *types.Transaction, timeout string) {
+	t.Helper()
 	config := traceConfig(`{result: function() { for (;;) {} }, fault: function() {}}`, "")
-	timeout := "1ns"
 	config.Timeout = &timeout
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := tracers.NewAPI(backend).TraceTransaction(context.Background(), txs[0].Hash(), config)
+		_, err := tracers.NewAPI(backend).TraceTransaction(context.Background(), tx.Hash(), config)
 		done <- err
 	}()
 	select {
@@ -733,6 +728,26 @@ func TestTraceUnchargedFailedTxTimeout(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the trace did not stop at its timeout")
 	}
+}
+
+// TestTraceTxResultTimeout checks that a trace stops at its timeout while its tracer is
+// busy with the result.
+func TestTraceTxResultTimeout(t *testing.T) {
+	backend, _, txs := newReplayBackend(t, func(baseFee *big.Int) []types.TxData {
+		return []types.TxData{transfer(0, baseFee, params.TxGas, nil)}
+	})
+	requireTraceTimesOut(t, backend, txs[0], "200ms")
+}
+
+// TestTraceUnchargedFailedTxTimeout checks that the tracer that reports a transaction
+// the chain did not charge stops once the trace has timed out, as the tracer of the
+// replay does.
+func TestTraceUnchargedFailedTxTimeout(t *testing.T) {
+	backend, block, txs := newReplayBackend(t, func(baseFee *big.Int) []types.TxData {
+		return []types.TxData{transfer(0, baseFee, 30000, transferInput)}
+	})
+	backend.baseFee = new(big.Int).Add(block.BaseFee(), common.Big1)
+	requireTraceTimesOut(t, backend, txs[0], "1ns")
 }
 
 // TestTraceCallBelowBaseFee checks that a call whose fee cap falls below the base fee

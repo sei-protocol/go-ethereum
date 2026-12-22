@@ -1118,9 +1118,9 @@ func (api *API) traceTx(ctx context.Context, tx *types.Transaction, message *cor
 		// returns its result.
 		ended = true
 	}
-	tracerMtx.Lock()
+	// Not under tracerMtx: the timeout takes it to stop a tracer that is still busy with
+	// its result.
 	res, err := tracer.GetResult()
-	tracerMtx.Unlock()
 	if err == nil && errors.Is(deadlineCtx.Err(), context.DeadlineExceeded) {
 		err = errExecutionTimeout
 	}
