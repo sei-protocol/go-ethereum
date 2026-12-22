@@ -352,8 +352,9 @@ func (e endedTxError) Unwrap() error {
 	return e.error
 }
 
-// unknownTxError is the error of a trace whose transaction failed before execution
-// although the chain executed it, or may have. The state it left on the chain is unknown.
+// unknownTxError is the error of a trace that does not know the state its transaction left
+// on the chain: the transaction failed before execution although the chain executed it, or
+// may have, or the trace timed out while executing it.
 type unknownTxError struct {
 	error
 }

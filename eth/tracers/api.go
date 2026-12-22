@@ -1109,6 +1109,10 @@ func (api *API) traceTx(ctx context.Context, tx *types.Transaction, message *cor
 		if frame, frameErr := ErrorFrame(err, tx, message, txctx, config, gasUsed); frame != nil || frameErr != nil {
 			return frame, frameErr
 		}
+	} else if evm.Cancelled() {
+		// The trace timed out before the execution was over, which may have cut it
+		// short: the state may hold only a part of the changes of the transaction.
+		return nil, unknownTxError{errExecutionTimeout}
 	} else {
 		// The transaction executed, so the state holds it whether or not the tracer
 		// returns its result.

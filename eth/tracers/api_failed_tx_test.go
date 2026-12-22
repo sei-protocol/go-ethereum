@@ -624,6 +624,55 @@ func TestTraceBlockTxExecutedOnChain(t *testing.T) {
 	}
 }
 
+// TestTraceBlockTxTimesOut traces a block whose first transaction runs out of time. If that
+// may have cut its execution short, the next transaction reports the timeout, rather than a
+// trace that starts from a part of the changes of the first. If the first executed in full
+// and only its result ran out of time, the next transaction is traced.
+func TestTraceBlockTxTimesOut(t *testing.T) {
+	backend, block, txs := newReplayBackend(t, func(baseFee *big.Int) []types.TxData {
+		feeCap := new(big.Int).Mul(baseFee, common.Big2)
+		return []types.TxData{
+			&types.DynamicFeeTx{
+				ChainID:   params.TestChainConfig.ChainID,
+				GasTipCap: new(big.Int),
+				GasFeeCap: feeCap,
+				Gas:       4000000,
+				Data:      common.FromHex("0x5b600056"), // JUMPDEST PUSH1 0 JUMP: loops until it runs out of gas
+			},
+			transfer(1, feeCap, params.TxGas, nil),
+		}
+	})
+	backend.metadata = true
+
+	for _, tc := range []struct {
+		name       string
+		tracer     string
+		timeout    string
+		nextTraced bool
+	}{
+		{name: "structLogger execution", timeout: "10ms"},
+		{name: "js execution", tracer: `{step: function() {}, result: function(ctx) { return ctx.gasUsed; }, fault: function() {}}`, timeout: "10ms"},
+		{name: "js result", tracer: `{result: function(ctx) { for (var end = Date.now() + 1500; ctx.txIndex == 0 && Date.now() < end;) {} return ctx.gasUsed; }, fault: function() {}}`, timeout: "1s", nextTraced: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := traceConfig(tc.tracer, "")
+			config.Timeout = &tc.timeout
+			results, err := tracers.NewAPI(backend).TraceBlockByNumber(context.Background(), rpc.BlockNumber(block.NumberU64()), config)
+			require.NoError(t, err)
+			require.Len(t, results, len(txs))
+			require.Contains(t, results[0].Error, "execution timeout")
+			if tc.nextTraced {
+				require.Empty(t, results[1].Error)
+				require.NotNil(t, results[1].Result)
+				return
+			}
+			require.Nil(t, results[1].Result)
+			require.Contains(t, results[1].Error, txs[0].Hash().Hex())
+			require.Contains(t, results[1].Error, "execution timeout")
+		})
+	}
+}
+
 // TestTraceUnchargedFailedTxTimeout checks that the tracer that reports a transaction
 // the chain did not charge stops once the trace has timed out, as the tracer of the
 // replay does.
