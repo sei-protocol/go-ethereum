@@ -99,6 +99,16 @@ func (api *API) newEVM(blockCtx vm.BlockContext, statedb vm.StateDB, number int6
 	return vm.NewEVMWithCustomPrecompiles(blockCtx, statedb, api.backend.ChainConfigAtHeight(number), vmConfig, api.backend.GetCustomPrecompiles(number))
 }
 
+// inOrderMetadata returns the metadata of a block whose transactions are all traced in
+// order, which is what a nil metadata slice stands for.
+func inOrderMetadata(block *types.Block) []tracersutils.TraceBlockMetadata {
+	metadata := make([]tracersutils.TraceBlockMetadata, len(block.Transactions()))
+	for i := range metadata {
+		metadata[i] = tracersutils.TraceBlockMetadata{ShouldIncludeInTraceResult: true, IdxInEthBlock: i}
+	}
+	return metadata
+}
+
 // traceBlockWithMetadata traces the transactions of block as described by
 // metadata. Entries flagged ShouldIncludeInTraceResult trace the transaction at
 // IdxInEthBlock; the others run their TraceRunnable, so that transactions which
@@ -260,6 +270,13 @@ type FailedTxBackend interface {
 	// bumped the nonce of its sender. It returns an error if the chain executed the
 	// transaction, which the trace of the transaction then reports.
 	FailedTxCharged(ctx context.Context, txHash common.Hash, err error) (bool, error)
+}
+
+// keepsFailedTxs reports whether the chain of the backend keeps a block transaction that
+// fails before execution as a failed transaction.
+func (api *API) keepsFailedTxs() bool {
+	backend, ok := api.backend.(FailedTxBackend)
+	return ok && backend.KeepsFailedTxs()
 }
 
 // endFailedTx ends tx, whose state transition failed with txErr before execution, with

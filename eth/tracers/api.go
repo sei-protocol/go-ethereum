@@ -595,7 +595,12 @@ func (api *API) traceBlock(ctx context.Context, block *types.Block, metadata []t
 	// A block described by metadata is traced in order, whatever the tracer: its
 	// replay runs the transactions outside the EVM block between those inside it,
 	// and a copy of such a chain's state (Sei) keeps reading the writes made to the
-	// original afterwards, so it cannot serve as the state of a parallel trace.
+	// original afterwards, so it cannot serve as the state of a parallel trace. A
+	// chain that keeps failed transactions has all its blocks traced that way, as the
+	// parallel trace aborts on such a transaction.
+	if metadata == nil && api.keepsFailedTxs() {
+		metadata = inOrderMetadata(block)
+	}
 	if metadata != nil {
 		return api.traceBlockWithMetadata(ctx, block, metadata, blockCtx, statedb, config)
 	}

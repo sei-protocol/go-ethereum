@@ -369,6 +369,34 @@ func TestTraceBlockFailedTxThenSameSender(t *testing.T) {
 	require.Equal(t, uint64(2), diff.Post[failedTxSender].Nonce)
 }
 
+// TestTraceBlockFailedTxWithoutMetadata traces a block that the backend describes without
+// metadata with a JS tracer. The chain keeps failed transactions, so the one that fails its
+// state transition does not abort the trace of the block.
+func TestTraceBlockFailedTxWithoutMetadata(t *testing.T) {
+	backend, block, txs := newReplayBackend(t, func(baseFee *big.Int) []types.TxData {
+		return []types.TxData{
+			transfer(0, baseFee, 30000, transferInput),
+			transfer(1, new(big.Int).Mul(baseFee, common.Big2), params.TxGas, nil),
+		}
+	})
+	backend.baseFee = new(big.Int).Add(block.BaseFee(), common.Big1)
+	txErr := fmt.Sprintf("%v: address %v, maxFeePerGas: %v, baseFee: %v", core.ErrFeeCapTooLow, failedTxSender.Hex(), block.BaseFee(), backend.baseFee)
+
+	results, err := tracers.NewAPI(backend).TraceBlockByNumber(context.Background(), rpc.BlockNumber(block.NumberU64()), traceConfig(jsTracer, ""))
+	require.NoError(t, err)
+	require.Len(t, results, len(txs))
+	for i, want := range []string{
+		fmt.Sprintf(`{"type":"CALL","error":"%s","gasUsed":0}`, txErr),
+		`{"type":"CALL","gasUsed":21000}`,
+	} {
+		require.Empty(t, results[i].Error)
+		require.Equal(t, txs[i].Hash(), results[i].TxHash)
+		have, err := json.Marshal(results[i].Result)
+		require.NoError(t, err)
+		require.JSONEq(t, want, string(have))
+	}
+}
+
 // TestTraceBlockFailedTxResultFails traces a block whose tracer fails to return the
 // result of a transaction that fails its state transition. The next transaction of the
 // same sender still relies on the failed transaction bumping its nonce.
