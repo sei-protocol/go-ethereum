@@ -40,6 +40,7 @@ import (
 	"github.com/ethereum/go-ethereum/internal/ethapi"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/holiman/uint256"
 )
 
 var errExecutionTimeout = errors.New("execution timeout")
@@ -62,7 +63,9 @@ type SeiBackend interface {
 	GetCustomPrecompiles(height int64) map[common.Address]vm.CustomPrecompiledContract
 	// PrepareTx prepares statedb for executing tx, before it is traced. On a state other
 	// than the native one, it starts tx on a fresh journal, so that reverting to snapshot
-	// 0 discards the changes of PrepareTx along with those of tx.
+	// 0 discards the changes of PrepareTx along with those of tx. An error fails tx before
+	// execution, as one of its state transition does, so it is how a backend fails tx for
+	// what the chain checks and the state transition does not.
 	PrepareTx(statedb vm.StateDB, tx *types.Transaction) error
 	// GetBlockContext returns the EVM block context used to execute block on
 	// top of statedb.
@@ -109,19 +112,25 @@ func inOrderMetadata(block *types.Block) []tracersutils.TraceBlockMetadata {
 	return metadata
 }
 
+// traceTx is replayTx for a caller that does not ask how tx left statedb.
+func (api *API) traceTx(ctx context.Context, tx *types.Transaction, message *core.Message, txctx *Context, vmctx vm.BlockContext, statedb vm.SeiStateDB, config *TraceConfig, precompiles vm.PrecompiledContracts) (interface{}, error) {
+	return api.replayTx(ctx, tx, message, txctx, vmctx, statedb, config, precompiles, new(bool))
+}
+
 // traceBlockWithMetadata traces the transactions of block as described by
 // metadata. Entries flagged ShouldIncludeInTraceResult trace the transaction at
 // IdxInEthBlock; the others run their TraceRunnable, so that transactions which
-// are not part of the EVM block still update the state. The transactions after one
-// that fails with an unknownTxError report that error instead of a trace, as the
-// state they start from is unknown.
+// are not part of the EVM block still update the state. On a chain that keeps failed
+// transactions, every transaction of the block changed the state, so once the replay
+// leaves one in another way than the chain did, those after it report that instead of a
+// trace from a state the chain never had.
 func (api *API) traceBlockWithMetadata(ctx context.Context, block *types.Block, metadata []tracersutils.TraceBlockMetadata, blockCtx vm.BlockContext, statedb vm.SeiStateDB, config *TraceConfig) ([]*TxTraceResult, error) {
 	var (
 		txs          = block.Transactions()
 		blockHash    = block.Hash()
 		signer       = types.MakeSigner(api.backend.ChainConfig(), block.Number(), block.Time())
 		results      = make([]*TxTraceResult, len(txs))
-		stateUnknown error // set once statedb no longer follows the chain
+		stateUnknown string // why the rest is not traced, once statedb no longer follows the chain
 	)
 	for i, md := range metadata {
 		if err := ctx.Err(); err != nil {
@@ -130,7 +139,7 @@ func (api *API) traceBlockWithMetadata(ctx context.Context, block *types.Block, 
 		if !md.ShouldIncludeInTraceResult {
 			// Not included in the result, but still needs to be run because it
 			// may affect the cumulative state.
-			if md.TraceRunnable != nil && stateUnknown == nil {
+			if md.TraceRunnable != nil && stateUnknown == "" {
 				md.TraceRunnable(statedb)
 			}
 			continue
@@ -140,38 +149,49 @@ func (api *API) traceBlockWithMetadata(ctx context.Context, block *types.Block, 
 			return nil, fmt.Errorf("trace metadata entry %d references transaction %d, block has %d", i, idx, len(txs))
 		}
 		tx := txs[idx]
-		if stateUnknown != nil {
-			results[idx] = &TxTraceResult{TxHash: tx.Hash(), Error: stateUnknown.Error()}
+		if stateUnknown != "" {
+			results[idx] = &TxTraceResult{TxHash: tx.Hash(), Error: stateUnknown}
 			continue
 		}
-		msg, _ := core.TransactionToMessage(tx, signer, block.BaseFee())
 		txctx := &Context{
 			BlockHash:   blockHash,
 			BlockNumber: block.Number(),
 			TxIndex:     idx,
 			TxHash:      tx.Hash(),
 		}
-		var res interface{}
-		err := api.checkReplayNonce(statedb, msg)
+		var (
+			res   interface{}
+			ended bool
+		)
+		msg, err := core.TransactionToMessage(tx, signer, block.BaseFee())
 		if err == nil {
-			res, err = api.traceTx(ctx, tx, msg, txctx, blockCtx, statedb, config, nil)
+			err = api.checkReplayNonce(statedb, msg)
+		}
+		if err == nil {
+			res, err = api.replayTx(ctx, tx, msg, txctx, blockCtx, statedb, config, nil, &ended)
 		}
 		if err != nil {
 			results[idx] = &TxTraceResult{TxHash: tx.Hash(), Error: err.Error()}
-			if errors.As(err, new(unknownTxError)) {
-				stateUnknown = fmt.Errorf("not traced, as the state after transaction %s is unknown: %w", tx.Hash().Hex(), err)
-				continue
-			}
-			// Discard the partial changes of the failed transaction. A transaction
-			// that ended has none, whether it executed or EndFailedTx ended it: later
-			// transactions rely on its changes, such as the nonce of its sender. The
-			// native state only changes once a transaction passes its pre-checks and
-			// has no snapshot to revert to otherwise.
-			if _, native := vm.NativeState(statedb); !native && !errors.As(err, new(endedTxError)) {
-				statedb.RevertToSnapshot(0)
-			}
 		} else {
 			results[idx] = &TxTraceResult{TxHash: tx.Hash(), Result: res}
+		}
+		if ended {
+			continue
+		}
+		// The chain executed tx, or ended it as a failed transaction if it keeps those.
+		// The replay did not, whatever the reason.
+		if api.keepsFailedTxs() || errors.Is(err, errExecutionTimeout) {
+			stateUnknown = fmt.Sprintf("not traced, as the state after transaction %s is unknown", tx.Hash().Hex())
+			if err != nil {
+				stateUnknown += ": " + err.Error()
+			}
+			continue
+		}
+		// Discard the partial changes of a transaction the chain rejects. The native
+		// state only changes once a transaction passes its pre-checks and has no
+		// snapshot to revert to otherwise.
+		if _, native := vm.NativeState(statedb); err != nil && !native {
+			statedb.RevertToSnapshot(0)
 		}
 	}
 	return results, nil
@@ -278,13 +298,13 @@ type FailedTxBackend interface {
 	// transaction that bumps the sender's nonce, rather than being rejected with no
 	// effect on the state.
 	KeepsFailedTxs() bool
-	// FailedTxCharged reports whether the chain charged the block transaction txHash,
-	// whose state transition failed with err before execution, its gas limit. The chain
-	// kept the changes it made to such a transaction before the failure, those PrepareTx
-	// replays among them, only if it charged it; otherwise it discarded them and only
-	// bumped the nonce of its sender. It returns an error if the chain executed the
-	// transaction, or if it cannot tell. The trace of the transaction then reports the
-	// error, and so do those of the transactions after it in its block.
+	// FailedTxCharged reports whether the chain charged its gas limit for the block
+	// transaction txHash, which PrepareTx or its state transition failed with err before
+	// execution. The chain kept the changes it made to such a transaction before the
+	// failure, those PrepareTx replays among them, only if it charged it; otherwise it
+	// discarded them and only bumped the nonce of its sender. It returns an error if the
+	// chain executed the transaction, or if it cannot tell. The trace of the transaction
+	// then reports the error, and so do those of the transactions after it in its block.
 	FailedTxCharged(ctx context.Context, txHash common.Hash, err error) (bool, error)
 }
 
@@ -295,9 +315,9 @@ func (api *API) keepsFailedTxs() bool {
 	return ok && backend.KeepsFailedTxs()
 }
 
-// checkReplayNonce returns an unknownTxError if a transaction of a traced block does not
-// use the next nonce of its sender in statedb. A chain that keeps failed transactions has
-// none of those in its blocks, so statedb no longer follows it.
+// checkReplayNonce returns an error if a transaction of a traced block does not use the
+// next nonce of its sender in statedb. A chain that keeps failed transactions has none of
+// those in its blocks, so statedb no longer follows it.
 func (api *API) checkReplayNonce(statedb vm.StateDB, message *core.Message) error {
 	next := statedb.GetNonce(message.From)
 	if message.Nonce == next || !api.keepsFailedTxs() {
@@ -307,41 +327,64 @@ func (api *API) checkReplayNonce(statedb vm.StateDB, message *core.Message) erro
 	if message.Nonce < next {
 		err = core.ErrNonceTooLow
 	}
-	return unknownTxError{fmt.Errorf("tracing failed: %w: address %v, tx: %d state: %d", err, message.From.Hex(), message.Nonce, next)}
+	return fmt.Errorf("tracing failed: %w: address %v, tx: %d state: %d", err, message.From.Hex(), message.Nonce, next)
 }
 
-// endFailedTx ends tx, whose state transition failed with txErr before execution, with
-// EndFailedTx when the chain of the backend keeps such a block transaction, and returns
-// the tracer that reports tx. It sets ended before it changes statedb, so that tx keeps
-// the state of a failed transaction if tracing it fails afterwards. If the chain did
-// not charge tx, the changes made to statedb since tx started are discarded, as the
-// chain discarded them, and as tracer saw tx start on them, a new tracer reports tx from
-// the state before it.
-func (api *API) endFailedTx(ctx context.Context, tracer *Tracer, tracingStateDB vm.StateDB, statedb vm.SeiStateDB, evm *vm.EVM, tx *types.Transaction, message *core.Message, txctx *Context, config *TraceConfig, txErr error, ended *bool) (*Tracer, uint64, error) {
+// prepareTx prepares statedb for tx with PrepareTx, and returns the funds its sender then
+// has to buy the gas of tx, or nil if PrepareTx fails tx.
+func (api *API) prepareTx(statedb vm.SeiStateDB, tx *types.Transaction, sender common.Address) (*uint256.Int, error) {
+	if err := api.backend.PrepareTx(statedb, tx); err != nil {
+		return nil, err
+	}
+	return statedb.GetBalance(sender).Clone(), nil
+}
+
+// boughtGas reports whether the replay of message bought its gas before it failed, which is
+// all that changes the balance of its sender from the funds prepareTx returned.
+func boughtGas(statedb vm.StateDB, message *core.Message, funds *uint256.Int) bool {
+	if funds == nil {
+		return false
+	}
+	free := message.GasLimit == 0 || message.GasPrice.IsZero()
+	return free || !statedb.GetBalance(message.From).Eq(funds)
+}
+
+// endFailedTx ends tx, which PrepareTx or its state transition failed with txErr before
+// execution, with EndFailedTx when the chain of the backend keeps such a block
+// transaction, and returns the tracer that reports tx. If the chain did not charge tx, the
+// changes made to statedb since tx started are discarded, as the chain discarded them, and
+// as tracer may have seen tx start on them, a new tracer reports tx from the state before
+// it. It returns an error if the chain executed tx, or charged it although the replay
+// failed before buying its gas with funds, which prepareTx returned. It sets ended before
+// it calls the tracer that reports tx, so that a failure of that tracer does not undo tx:
+// statedb then only lacks the nonce bump, which replayTx makes up for.
+func (api *API) endFailedTx(ctx context.Context, tracer *Tracer, statedb vm.SeiStateDB, evm *vm.EVM, tx *types.Transaction, message *core.Message, txctx *Context, config *TraceConfig, txErr error, funds *uint256.Int, ended *bool) (*Tracer, uint64, error) {
 	backend, ok := api.backend.(FailedTxBackend)
 	if !ok || !backend.KeepsFailedTxs() || !EndsAsFailedTx(statedb, message, txctx) {
 		return tracer, 0, nil
 	}
 	charged, err := backend.FailedTxCharged(ctx, txctx.TxHash, txErr)
 	if err != nil {
-		return tracer, 0, unknownTxError{err}
+		return tracer, 0, err
 	}
+	if charged && !boughtGas(statedb, message, funds) {
+		return tracer, 0, fmt.Errorf("the chain charged transaction %s, whose replay failed before that: %w", txctx.TxHash.Hex(), txErr)
+	}
+	tracingStateDB := evm.StateDB
 	if !charged {
 		if tracer, err = api.newTracer(config, txctx, evm.Context.BlockNumber); err != nil {
 			return nil, 0, err
 		}
-	}
-	*ended = true
-	if !charged {
+		tracingStateDB = state.NewHookedState(statedb, tracer.Hooks)
 		// The native state has no snapshot to revert to, but nothing to discard either:
 		// a transaction the chain did not charge fails before buying its gas.
 		if _, native := vm.NativeState(statedb); !native {
 			statedb.RevertToSnapshot(0)
 		}
-		tracingStateDB = state.NewHookedState(statedb, tracer.Hooks)
-		if tracer.OnTxStart != nil {
-			tracer.OnTxStart(evm.GetVMContext(), tx, message.From)
-		}
+	}
+	*ended = true
+	if !charged && tracer.OnTxStart != nil {
+		tracer.OnTxStart(evm.GetVMContext(), tx, message.From)
 	}
 	gasUsed, _ := EndFailedTx(tracer.Hooks, tracingStateDB, tx, message, txctx, txErr, charged)
 	return tracer, gasUsed, nil
@@ -359,28 +402,6 @@ func (api *API) newTracer(config *TraceConfig, txctx *Context, number *big.Int) 
 		}, nil
 	}
 	return DefaultDirectory.New(*config.Tracer, txctx, config.TracerConfig, api.backend.ChainConfigAtHeight(number.Int64()))
-}
-
-// endedTxError is the error of a trace that failed after its transaction ended, whether
-// it executed or EndFailedTx ended it. The state holds the transaction in full.
-type endedTxError struct {
-	error
-}
-
-func (e endedTxError) Unwrap() error {
-	return e.error
-}
-
-// unknownTxError is the error of a trace that does not know the state its transaction left
-// on the chain: the sender has another nonce than on the chain, the transaction failed
-// before execution although the chain executed it, or may have, or the trace timed out
-// while executing it.
-type unknownTxError struct {
-	error
-}
-
-func (e unknownTxError) Unwrap() error {
-	return e.error
 }
 
 // WithoutFailedTxEnd returns hooks that do not end a transaction whose state transition

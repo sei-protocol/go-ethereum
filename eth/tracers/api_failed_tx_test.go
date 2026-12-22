@@ -69,13 +69,15 @@ var (
 // as the transactions of a Sei block can. Like Sei's, its state is not the native one.
 type replayBackend struct {
 	*tracers.TestBackend
-	baseFee   *big.Int            // base fee of the replay, if set
-	config    *params.ChainConfig // post-merge chain config of the replay, if set
-	metadata  bool                // whether blocks are traced through their metadata
-	charged   bool                // whether the chain charged the transactions that failed before execution
-	chargeErr error               // error FailedTxCharged returns, if set
-	cast      common.Address      // address whose funds PrepareTx moves to failedTxSender, if set
-	runnable  func(vm.StateDB)    // non-EVM transaction run after the first transaction of a block, if set
+	baseFee   *big.Int                       // base fee of the replay, if set
+	config    *params.ChainConfig            // post-merge chain config of the replay, if set
+	metadata  bool                           // whether blocks are traced through their metadata
+	charged   bool                           // whether the chain charged the transactions that failed before execution
+	chargeErr error                          // error FailedTxCharged returns, if set
+	cast      common.Address                 // address whose funds PrepareTx moves to failedTxSender, if set
+	prepare   func(*types.Transaction) error // checks of PrepareTx, made after it moved those funds, if set
+	runnable  func(vm.StateDB)               // non-EVM transaction run after the first transaction of a block, if set
+	chainID   *big.Int                       // chain ID of the signer of the replay, if set
 }
 
 // seiStateDB hides the native state behind vm.SeiStateDB, as Sei's state is.
@@ -87,6 +89,14 @@ func (b *replayBackend) KeepsFailedTxs() bool { return true }
 
 func (b *replayBackend) FailedTxCharged(context.Context, common.Hash, error) (bool, error) {
 	return b.charged, b.chargeErr
+}
+
+func (b *replayBackend) ChainConfig() *params.ChainConfig {
+	config := *b.TestBackend.ChainConfig()
+	if b.chainID != nil {
+		config.ChainID = b.chainID
+	}
+	return &config
 }
 
 func (b *replayBackend) ChainConfigAtHeight(height int64) *params.ChainConfig {
@@ -135,7 +145,8 @@ func (b *replayBackend) GetBlockContext(ctx context.Context, block *types.Block,
 // PrepareTx starts every transaction on a fresh journal, so that snapshot 0 is the
 // state before the transaction, as it is in Sei's state. If cast is set, it then
 // associates failedTxSender in a transaction it sends, as Sei's ante handler does: the
-// funds at cast move to failedTxSender.
+// funds at cast move to failedTxSender. The checks of prepare come last, as those of
+// Sei's ante handler do.
 func (b *replayBackend) PrepareTx(statedb vm.StateDB, tx *types.Transaction) error {
 	statedb.Finalise(params.Rules{IsEIP158: true})
 	statedb.Snapshot()
@@ -145,7 +156,35 @@ func (b *replayBackend) PrepareTx(statedb vm.StateDB, tx *types.Transaction) err
 			statedb.AddBalance(failedTxSender, funds, tracing.BalanceChangeUnspecified)
 		}
 	}
+	if b.prepare != nil {
+		return b.prepare(tx)
+	}
 	return nil
+}
+
+// failFeeCheck makes the replay of tx, whose fee cap is the base fee of block, fail its
+// fee check, and returns the error. The check that fails is the one of its state
+// transition, or one that PrepareTx makes before it if inPrepareTx is set.
+func (b *replayBackend) failFeeCheck(block *types.Block, tx *types.Transaction, inPrepareTx bool) error {
+	baseFee := new(big.Int).Add(block.BaseFee(), common.Big1)
+	txErr := fmt.Errorf("%w: address %v, maxFeePerGas: %v, baseFee: %v", core.ErrFeeCapTooLow, failedTxSender.Hex(), block.BaseFee(), baseFee)
+	if !inPrepareTx {
+		b.baseFee = baseFee
+		return txErr
+	}
+	b.prepare = func(prepared *types.Transaction) error {
+		if prepared.Hash() == tx.Hash() {
+			return txErr
+		}
+		return nil
+	}
+	return txErr
+}
+
+// testFeeCheck runs test for each of the fee checks that failFeeCheck makes fail.
+func testFeeCheck(t *testing.T, test func(t *testing.T, inPrepareTx bool)) {
+	t.Run("state transition", func(t *testing.T) { test(t, false) })
+	t.Run("PrepareTx", func(t *testing.T) { test(t, true) })
 }
 
 func (b *replayBackend) replayContext(vmctx vm.BlockContext) vm.BlockContext {
@@ -245,12 +284,15 @@ func requireTraces(t *testing.T, api *tracers.API, tx *types.Transaction, cases 
 // TestTraceTxBelowBaseFee traces a block transaction whose fee cap falls below the base
 // fee: the chain fails it before charging it, and bumps the sender's nonce.
 func TestTraceTxBelowBaseFee(t *testing.T) {
+	testFeeCheck(t, testTraceTxBelowBaseFee)
+}
+
+func testTraceTxBelowBaseFee(t *testing.T, inPrepareTx bool) {
 	backend, block, txs := newReplayBackend(t, func(baseFee *big.Int) []types.TxData {
 		return []types.TxData{transfer(0, baseFee, 30000, transferInput)}
 	})
-	backend.baseFee = new(big.Int).Add(block.BaseFee(), common.Big1)
 	tx := txs[0]
-	txErr := fmt.Sprintf("%v: address %v, maxFeePerGas: %v, baseFee: %v", core.ErrFeeCapTooLow, failedTxSender.Hex(), block.BaseFee(), backend.baseFee)
+	txErr := backend.failFeeCheck(block, tx, inPrepareTx).Error()
 	input := hexutil.Encode(transferInput)
 	callFrame := fmt.Sprintf(`{"from":"%s","gas":"0x7530","gasUsed":"0x0","to":"%s","input":"%s","error":"%s","value":"0x3e8","type":"CALL"}`,
 		lower(failedTxSender), lower(failedTxTo), input, txErr)
@@ -317,16 +359,20 @@ func TestTraceTxBelowFloorDataGas(t *testing.T) {
 }
 
 // TestTraceBlockFailedTxThenSameSender traces a block in which a transaction that fails
-// its state transition is followed by a transaction of the same sender, whose nonce
-// relies on the failed transaction bumping it.
+// its fee check is followed by a transaction of the same sender, whose nonce relies on
+// the failed transaction bumping it.
 func TestTraceBlockFailedTxThenSameSender(t *testing.T) {
+	testFeeCheck(t, testTraceBlockFailedTxThenSameSender)
+}
+
+func testTraceBlockFailedTxThenSameSender(t *testing.T, inPrepareTx bool) {
 	backend, block, txs := newReplayBackend(t, func(baseFee *big.Int) []types.TxData {
 		return []types.TxData{
 			transfer(0, baseFee, 30000, transferInput),
 			transfer(1, new(big.Int).Mul(baseFee, common.Big2), params.TxGas, nil),
 		}
 	})
-	backend.baseFee = new(big.Int).Add(block.BaseFee(), common.Big1)
+	backend.failFeeCheck(block, txs[0], inPrepareTx)
 	backend.metadata = true
 	api := tracers.NewAPI(backend)
 	number := rpc.BlockNumber(block.NumberU64())
@@ -477,13 +523,17 @@ func traceAssociatedFailedTx(t *testing.T, backend *replayBackend, block *types.
 // traced from the state before it, and the rest of the block sees the sender
 // unassociated.
 func TestTraceBlockUnchargedFailedTx(t *testing.T) {
+	testFeeCheck(t, testTraceBlockUnchargedFailedTx)
+}
+
+func testTraceBlockUnchargedFailedTx(t *testing.T, inPrepareTx bool) {
 	backend, block, txs := newReplayBackend(t, func(baseFee *big.Int) []types.TxData {
 		return []types.TxData{
 			transfer(0, baseFee, 30000, transferInput),
 			transfer(1, new(big.Int).Mul(baseFee, common.Big2), params.TxGas, nil),
 		}
 	})
-	backend.baseFee = new(big.Int).Add(block.BaseFee(), common.Big1)
+	backend.failFeeCheck(block, txs[0], inPrepareTx)
 	want := fmt.Sprintf(`{"post":{"%s":{"nonce":1}},"pre":{"%s":{"balance":"%s"}}}`,
 		lower(failedTxSender), lower(failedTxSender), hexutil.EncodeBig(failedTxBalance))
 
@@ -530,6 +580,26 @@ func TestTraceBlockChargedFailedTx(t *testing.T) {
 
 	sender, cast := traceAssociatedFailedTx(t, backend, block, txs, want)
 	require.Equal(t, uint256.MustFromBig(charged), sender, "the rest of the block sees the sender associated and charged")
+	require.True(t, cast.IsZero())
+}
+
+// TestTraceBlockChargedFreeTx traces a block whose first transaction fails after the chain
+// charged it at a gas price of zero, which leaves the balance of its sender as it was.
+func TestTraceBlockChargedFreeTx(t *testing.T) {
+	backend, block, txs := newReplayBackendFrom(t, new(big.Int), func(*big.Int) []types.TxData {
+		return []types.TxData{
+			transfer(0, new(big.Int), 22600, floorInput),
+			transfer(1, common.Big1, params.TxGas, nil),
+		}
+	})
+	backend.config = params.MergedTestChainConfig
+	backend.charged = true
+	associated := new(big.Int).Add(failedTxBalance, failedTxCastBalance)
+	want := fmt.Sprintf(`{"post":{"%s":{"nonce":1}},"pre":{"%s":{"balance":"%s"}}}`,
+		lower(failedTxSender), lower(failedTxSender), hexutil.EncodeBig(associated))
+
+	sender, cast := traceAssociatedFailedTx(t, backend, block, txs, want)
+	require.Equal(t, uint256.MustFromBig(associated), sender, "the rest of the block sees the sender associated")
 	require.True(t, cast.IsZero())
 }
 
@@ -624,6 +694,96 @@ func TestTraceBlockTxExecutedOnChain(t *testing.T) {
 	}
 }
 
+// TestTraceBlockReplayDiverges traces blocks whose replay leaves the first transaction in
+// another way than the chain did, which executed it or ended it as a failed transaction.
+// Nothing after it is traced or run, as the chain never had the state that would start from.
+func TestTraceBlockReplayDiverges(t *testing.T) {
+	tracers.DefaultDirectory.Register("executionPanicTracer", func(*tracers.Context, json.RawMessage, *params.ChainConfig) (*tracers.Tracer, error) {
+		return &tracers.Tracer{
+			Hooks:     &tracing.Hooks{OnEnter: func(int, byte, common.Address, common.Address, []byte, uint64, *big.Int) { panic("tracer failed") }},
+			GetResult: func() (json.RawMessage, error) { return json.RawMessage(`{}`), nil },
+			Stop:      func(error) {},
+		}, nil
+	}, false)
+	timeout := "soon"
+	preparePanics := func(b *replayBackend, _ *types.Block, _ *types.Transaction) {
+		b.prepare = func(*types.Transaction) error { panic("store closed") }
+	}
+
+	for _, tc := range []struct {
+		name   string
+		replay func(b *replayBackend, block *types.Block, tx *types.Transaction)
+		config *tracers.TraceConfig
+		want   string // error of the first transaction, which has a result if empty
+	}{
+		{
+			name: "PrepareTx fails an executed transaction",
+			replay: func(b *replayBackend, block *types.Block, tx *types.Transaction) {
+				b.failFeeCheck(block, tx, true)
+				b.chargeErr = errors.New("the chain executed the transaction")
+			},
+			config: traceConfig("callTracer", ""),
+			want:   "the chain executed the transaction",
+		},
+		{
+			name: "PrepareTx fails a charged transaction",
+			replay: func(b *replayBackend, block *types.Block, tx *types.Transaction) {
+				b.failFeeCheck(block, tx, true)
+				b.charged = true
+			},
+			config: traceConfig("callTracer", ""),
+			want:   "the chain charged transaction",
+		},
+		{
+			name: "state transition fails a charged transaction before its charge",
+			replay: func(b *replayBackend, block *types.Block, tx *types.Transaction) {
+				b.failFeeCheck(block, tx, false)
+				b.charged = true
+			},
+			config: traceConfig("callTracer", ""),
+			want:   "the chain charged transaction",
+		},
+		{name: "PrepareTx panics", replay: preparePanics, config: traceConfig("prestateTracer", ""), want: "store closed"},
+		{name: "PrepareTx panics, callTracer", replay: preparePanics, config: traceConfig("callTracer", "")},
+		{name: "tracer panics", config: traceConfig("executionPanicTracer", ""), want: "tracer failed"},
+		{name: "invalid tracer config", config: traceConfig("callTracer", `{"onlyTopCall":"yes"}`), want: "cannot unmarshal"},
+		{name: "invalid timeout", config: &tracers.TraceConfig{Timeout: &timeout}, want: "invalid duration"},
+		{
+			name:   "unknown sender",
+			replay: func(b *replayBackend, _ *types.Block, _ *types.Transaction) { b.chainID = common.Big2 },
+			want:   types.ErrInvalidChainId.Error(),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend, block, txs := newReplayBackend(t, func(baseFee *big.Int) []types.TxData {
+				return []types.TxData{
+					transfer(0, baseFee, 30000, transferInput),
+					transfer(1, new(big.Int).Mul(baseFee, common.Big2), params.TxGas, nil),
+				}
+			})
+			if tc.replay != nil {
+				tc.replay(backend, block, txs[0])
+			}
+			backend.metadata = true
+			backend.runnable = func(vm.StateDB) { t.Error("the non-EVM transaction ran") }
+
+			results, err := tracers.NewAPI(backend).TraceBlockByNumber(context.Background(), rpc.BlockNumber(block.NumberU64()), tc.config)
+			require.NoError(t, err)
+			require.Len(t, results, len(txs))
+			if tc.want == "" {
+				require.Empty(t, results[0].Error)
+				require.NotNil(t, results[0].Result)
+			} else {
+				require.Nil(t, results[0].Result)
+				require.Contains(t, results[0].Error, tc.want)
+			}
+			require.Nil(t, results[1].Result)
+			require.Contains(t, results[1].Error, "not traced, as the state after transaction "+txs[0].Hash().Hex()+" is unknown")
+			require.Contains(t, results[1].Error, results[0].Error)
+		})
+	}
+}
+
 // TestTraceBlockNonceMismatch traces a block whose replay leaves the sender of the second
 // transaction at another nonce than that transaction used. The chain only keeps
 // transactions that use the next nonce of their sender, so the replay no longer follows it,
@@ -685,16 +845,22 @@ func TestTraceBlockTxTimesOut(t *testing.T) {
 		name       string
 		tracer     string
 		timeout    string
+		rejects    bool // whether the chain rejects failed transactions
 		nextTraced bool
 	}{
 		{name: "structLogger execution", timeout: "10ms"},
+		{name: "structLogger execution, failed transactions rejected", timeout: "10ms", rejects: true},
 		{name: "js execution", tracer: `{step: function() {}, result: function(ctx) { return ctx.gasUsed; }, fault: function() {}}`, timeout: "10ms"},
 		{name: "js result", tracer: `{result: function(ctx) { for (var end = Date.now() + 1500; ctx.txIndex == 0 && Date.now() < end;) {} return ctx.gasUsed; }, fault: function() {}}`, timeout: "1s", nextTraced: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			config := traceConfig(tc.tracer, "")
 			config.Timeout = &tc.timeout
-			results, err := tracers.NewAPI(backend).TraceBlockByNumber(context.Background(), rpc.BlockNumber(block.NumberU64()), config)
+			api := tracers.NewAPI(backend)
+			if tc.rejects {
+				api = tracers.NewAPI(&rejectingBackend{backend})
+			}
+			results, err := api.TraceBlockByNumber(context.Background(), rpc.BlockNumber(block.NumberU64()), config)
 			require.NoError(t, err)
 			require.Len(t, results, len(txs))
 			require.Contains(t, results[0].Error, "execution timeout")

@@ -1018,10 +1018,11 @@ func (api *API) TraceCall(ctx context.Context, args ethapi.TransactionArgs, bloc
 	return api.traceTx(ctx, tx, msg, new(Context), blockContext, statedb, traceConfig, precompiles)
 }
 
-// traceTx configures a new tracer according to the provided configuration, and
+// replayTx configures a new tracer according to the provided configuration, and
 // executes the given message in the provided environment. The return value will
-// be tracer dependent.
-func (api *API) traceTx(ctx context.Context, tx *types.Transaction, message *core.Message, txctx *Context, vmctx vm.BlockContext, statedb vm.SeiStateDB, config *TraceConfig, precompiles vm.PrecompiledContracts) (value interface{}, returnErr error) {
+// be tracer dependent. It sets ended once statedb holds tx as the chain left it,
+// executed or ended as a failed transaction, whether or not it returns a trace.
+func (api *API) replayTx(ctx context.Context, tx *types.Transaction, message *core.Message, txctx *Context, vmctx vm.BlockContext, statedb vm.SeiStateDB, config *TraceConfig, precompiles vm.PrecompiledContracts, ended *bool) (value interface{}, returnErr error) {
 	var (
 		tracer    *Tracer
 		tracerMtx sync.Mutex
@@ -1029,7 +1030,6 @@ func (api *API) traceTx(ctx context.Context, tx *types.Transaction, message *cor
 		timeout   = defaultTraceTimeout
 	)
 	startingNonce := statedb.GetNonce(message.From)
-	var ended bool
 	defer func() {
 		if r := recover(); r != nil {
 			value, returnErr = errorTrace(fmt.Errorf("%v", r), tx, message, txctx, vmctx, config)
@@ -1039,9 +1039,6 @@ func (api *API) traceTx(ctx context.Context, tx *types.Transaction, message *cor
 		// EndFailedTx bumps it itself for a transaction it ends.
 		if nonce := statedb.GetNonce(message.From); nonce == startingNonce {
 			statedb.SetNonce(message.From, nonce+1, tracing.NonceChangeUnspecified)
-		}
-		if ended && returnErr != nil {
-			returnErr = endedTxError{returnErr}
 		}
 	}()
 	if config == nil {
@@ -1083,16 +1080,16 @@ func (api *API) traceTx(ctx context.Context, tx *types.Transaction, message *cor
 
 	// Call Prepare to clear out the statedb access list
 	statedb.SetTxContext(txctx.TxHash, txctx.TxIndex, uint32(txctx.TxIndex+1))
-	if err := api.backend.PrepareTx(statedb, tx); err != nil {
-		return errorTrace(err, tx, message, txctx, vmctx, config)
+	funds, err := api.prepareTx(statedb, tx, message.From)
+	if err == nil {
+		_, _, err = core.ApplyTransactionWithEVM(ctx, message, core.NewGasPool(message.GasLimit), statedb, vmctx.BlockNumber, txctx.BlockHash, vmctx.Time, tx, evm)
 	}
-	_, _, err = core.ApplyTransactionWithEVM(ctx, message, core.NewGasPool(message.GasLimit), statedb, vmctx.BlockNumber, txctx.BlockHash, vmctx.Time, tx, evm)
 	if err != nil {
-		reporter, gasUsed, endErr := api.endFailedTx(ctx, tracer, tracingStateDB, statedb, evm, tx, message, txctx, config, err, &ended)
+		reporter, gasUsed, endErr := api.endFailedTx(ctx, tracer, statedb, evm, tx, message, txctx, config, err, funds, ended)
 		if endErr != nil {
 			return nil, endErr
 		}
-		if !ended {
+		if !*ended {
 			return errorTrace(err, tx, message, txctx, vmctx, config)
 		}
 		if reporter != tracer {
@@ -1112,11 +1109,11 @@ func (api *API) traceTx(ctx context.Context, tx *types.Transaction, message *cor
 	} else if evm.Cancelled() {
 		// The trace timed out before the execution was over, which may have cut it
 		// short: the state may hold only a part of the changes of the transaction.
-		return nil, unknownTxError{errExecutionTimeout}
+		return nil, errExecutionTimeout
 	} else {
 		// The transaction executed, so the state holds it whether or not the tracer
 		// returns its result.
-		ended = true
+		*ended = true
 	}
 	// Not under tracerMtx: the timeout takes it to stop a tracer that is still busy with
 	// its result.
