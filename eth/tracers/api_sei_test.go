@@ -343,9 +343,8 @@ func newPrecompileTracer(*Context, json.RawMessage, *params.ChainConfig) (*Trace
 	}, nil
 }
 
+// TestTraceCallCustomPrecompile does not run in parallel, as it registers a tracer.
 func TestTraceCallCustomPrecompile(t *testing.T) {
-	t.Parallel()
-
 	backend, accounts := newMetadataTestBackend(t)
 	defer backend.teardown()
 
