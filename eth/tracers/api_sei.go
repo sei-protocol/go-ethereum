@@ -151,7 +151,11 @@ func (api *API) traceBlockWithMetadata(ctx context.Context, block *types.Block, 
 			TxIndex:     idx,
 			TxHash:      tx.Hash(),
 		}
-		res, err := api.traceTx(ctx, tx, msg, txctx, blockCtx, statedb, config, nil)
+		var res interface{}
+		err := api.checkReplayNonce(statedb, msg)
+		if err == nil {
+			res, err = api.traceTx(ctx, tx, msg, txctx, blockCtx, statedb, config, nil)
+		}
 		if err != nil {
 			results[idx] = &TxTraceResult{TxHash: tx.Hash(), Error: err.Error()}
 			if errors.As(err, new(unknownTxError)) {
@@ -291,6 +295,21 @@ func (api *API) keepsFailedTxs() bool {
 	return ok && backend.KeepsFailedTxs()
 }
 
+// checkReplayNonce returns an unknownTxError if a transaction of a traced block does not
+// use the next nonce of its sender in statedb. A chain that keeps failed transactions has
+// none of those in its blocks, so statedb no longer follows it.
+func (api *API) checkReplayNonce(statedb vm.StateDB, message *core.Message) error {
+	next := statedb.GetNonce(message.From)
+	if message.Nonce == next || !api.keepsFailedTxs() {
+		return nil
+	}
+	err := core.ErrNonceTooHigh
+	if message.Nonce < next {
+		err = core.ErrNonceTooLow
+	}
+	return unknownTxError{fmt.Errorf("tracing failed: %w: address %v, tx: %d state: %d", err, message.From.Hex(), message.Nonce, next)}
+}
+
 // endFailedTx ends tx, whose state transition failed with txErr before execution, with
 // EndFailedTx when the chain of the backend keeps such a block transaction, and returns
 // the tracer that reports tx. It sets ended before it changes statedb, so that tx keeps
@@ -353,8 +372,9 @@ func (e endedTxError) Unwrap() error {
 }
 
 // unknownTxError is the error of a trace that does not know the state its transaction left
-// on the chain: the transaction failed before execution although the chain executed it, or
-// may have, or the trace timed out while executing it.
+// on the chain: the sender has another nonce than on the chain, the transaction failed
+// before execution although the chain executed it, or may have, or the trace timed out
+// while executing it.
 type unknownTxError struct {
 	error
 }

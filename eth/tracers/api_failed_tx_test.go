@@ -624,6 +624,43 @@ func TestTraceBlockTxExecutedOnChain(t *testing.T) {
 	}
 }
 
+// TestTraceBlockNonceMismatch traces a block whose replay leaves the sender of the second
+// transaction at another nonce than that transaction used. The chain only keeps
+// transactions that use the next nonce of their sender, so the replay no longer follows it,
+// and the rest of the block is not traced.
+func TestTraceBlockNonceMismatch(t *testing.T) {
+	backend, block, txs := newReplayBackend(t, func(baseFee *big.Int) []types.TxData {
+		feeCap := new(big.Int).Mul(baseFee, common.Big2)
+		return []types.TxData{
+			transfer(0, feeCap, params.TxGas, nil),
+			transfer(1, feeCap, params.TxGas, nil),
+			transfer(2, feeCap, params.TxGas, nil),
+		}
+	})
+	backend.metadata = true
+	backend.runnable = func(statedb vm.StateDB) {
+		statedb.SetNonce(failedTxSender, 2, tracing.NonceChangeUnspecified)
+	}
+
+	for name, config := range map[string]*tracers.TraceConfig{
+		"structLogger": nil,
+		"callTracer":   traceConfig("callTracer", ""),
+		"js":           traceConfig(jsTracer, ""),
+	} {
+		t.Run(name, func(t *testing.T) {
+			results, err := tracers.NewAPI(backend).TraceBlockByNumber(context.Background(), rpc.BlockNumber(block.NumberU64()), config)
+			require.NoError(t, err)
+			require.Len(t, results, len(txs))
+			require.Empty(t, results[0].Error)
+			require.Nil(t, results[1].Result)
+			require.Contains(t, results[1].Error, core.ErrNonceTooLow.Error())
+			require.Nil(t, results[2].Result)
+			require.Contains(t, results[2].Error, txs[1].Hash().Hex())
+			require.Contains(t, results[2].Error, core.ErrNonceTooLow.Error())
+		})
+	}
+}
+
 // TestTraceBlockTxTimesOut traces a block whose first transaction runs out of time. If that
 // may have cut its execution short, the next transaction reports the timeout, rather than a
 // trace that starts from a part of the changes of the first. If the first executed in full
