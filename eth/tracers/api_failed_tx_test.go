@@ -163,8 +163,16 @@ func (b *replayBackend) replayContext(vmctx vm.BlockContext) vm.BlockContext {
 // the coinbase exist, as Sei's coinbase does, and failedTxCast holds funds.
 func newReplayBackend(t *testing.T, txs func(baseFee *big.Int) []types.TxData) (*replayBackend, *types.Block, []*types.Transaction) {
 	t.Helper()
+	return newReplayBackendFrom(t, nil, txs)
+}
+
+// newReplayBackendFrom is newReplayBackend with the base fee of the genesis block, which
+// is the default one if nil.
+func newReplayBackendFrom(t *testing.T, genesisBaseFee *big.Int, txs func(baseFee *big.Int) []types.TxData) (*replayBackend, *types.Block, []*types.Transaction) {
+	t.Helper()
 	genesis := &core.Genesis{
-		Config: params.TestChainConfig,
+		Config:  params.TestChainConfig,
+		BaseFee: genesisBaseFee,
 		Alloc: types.GenesisAlloc{
 			failedTxSender:   {Balance: failedTxBalance},
 			failedTxTo:       {Balance: common.Big1},
@@ -453,6 +461,25 @@ func TestTraceBlockUnchargedFailedTx(t *testing.T) {
 
 	sender, cast := traceAssociatedFailedTx(t, backend, block, txs, want)
 	require.Equal(t, uint256.MustFromBig(failedTxBalance), sender, "the rest of the block sees the sender unassociated")
+	require.Equal(t, uint256.MustFromBig(failedTxCastBalance), cast)
+}
+
+// TestTraceBlockZeroFeeTx traces a block whose first transaction offers no fee at all. The
+// chain fails it as it fails any other transaction below the base fee, although a call may
+// leave its fees at zero.
+func TestTraceBlockZeroFeeTx(t *testing.T) {
+	backend, block, txs := newReplayBackendFrom(t, new(big.Int), func(*big.Int) []types.TxData {
+		return []types.TxData{
+			transfer(0, new(big.Int), 30000, transferInput),
+			transfer(1, common.Big1, params.TxGas, nil),
+		}
+	})
+	backend.baseFee = common.Big1
+	want := fmt.Sprintf(`{"post":{"%s":{"nonce":1}},"pre":{"%s":{"balance":"%s"}}}`,
+		lower(failedTxSender), lower(failedTxSender), hexutil.EncodeBig(failedTxBalance))
+
+	sender, cast := traceAssociatedFailedTx(t, backend, block, txs, want)
+	require.Equal(t, uint256.MustFromBig(failedTxBalance), sender, "the rest of the block sees neither the association nor the transfer")
 	require.Equal(t, uint256.MustFromBig(failedTxCastBalance), cast)
 }
 

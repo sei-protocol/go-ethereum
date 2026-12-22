@@ -1046,7 +1046,10 @@ func (api *API) traceTx(ctx context.Context, tx *types.Transaction, message *cor
 		return nil, err
 	}
 	tracingStateDB := state.NewHookedState(statedb, tracer.Hooks)
-	evm := api.newEVM(vmctx, tracingStateDB, vmctx.BlockNumber.Int64(), vm.Config{Tracer: WithoutFailedTxEnd(tracer.Hooks), NoBaseFee: true})
+	// A call may leave its fees at zero. A block transaction has to meet the base fee
+	// even then, as it had to on chain.
+	isCall := txctx.BlockHash == (common.Hash{})
+	evm := api.newEVM(vmctx, tracingStateDB, vmctx.BlockNumber.Int64(), vm.Config{Tracer: WithoutFailedTxEnd(tracer.Hooks), NoBaseFee: isCall})
 	defer evm.Release()
 
 	if precompiles != nil {
