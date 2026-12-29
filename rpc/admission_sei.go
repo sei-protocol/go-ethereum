@@ -65,7 +65,10 @@ var errBudgetWaitTimeout = errors.New(errMsgBudgetWaitTimeout)
 // sites only change by one argument.
 type handlerSeiConfig struct {
 	wsConcurrentBudget *semaphore.Weighted
-	readLimit          int64
+	// responseBudget bounds the response bytes the server holds at once, across every
+	// connection and transport; see Server.SetConcurrentResponseBytes.
+	responseBudget *semaphore.Weighted
+	readLimit      int64
 	// admissionEventHook is called on WS admission-control events (see
 	// WSAdmissionReason*).
 	admissionEventHook func(reason string)

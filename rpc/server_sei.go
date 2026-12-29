@@ -31,6 +31,7 @@ type serverSei struct {
 	denyList                 map[string]struct{}
 	wsConcurrentRequestBytes int64 // configured limit; 0 disables
 	wsConcurrentBudget       *semaphore.Weighted
+	responseBudget           *semaphore.Weighted
 	admissionEventHook       func(reason string)
 	wsAdmissionTimeout       time.Duration
 	deadlineHook             DeadlineHook
@@ -40,6 +41,7 @@ type serverSei struct {
 func (s *Server) handlerSeiConfig() handlerSeiConfig {
 	return handlerSeiConfig{
 		wsConcurrentBudget: s.wsConcurrentBudget,
+		responseBudget:     s.responseBudget,
 		readLimit:          s.wsReadLimit,
 		admissionEventHook: s.admissionEventHook,
 		wsAdmissionTimeout: s.wsAdmissionTimeout,
@@ -75,6 +77,23 @@ func (s *Server) SetReadLimits(limit int64) {
 func (s *Server) SetWSConcurrentRequestBytes(limit int64) {
 	s.wsConcurrentRequestBytes = limit
 	s.recomputeWSConcurrentBudget()
+}
+
+// SetConcurrentResponseBytes bounds the total size, in bytes, of JSON-RPC responses the server
+// holds in memory at once, across every connection and both transports. A response that does not
+// fit is replaced by an error rather than queued, and a response larger than the whole budget
+// never fits. Set to 0 to disable the limit.
+//
+// A response is built before it is charged, so this bounds how many finished responses the server
+// holds while their clients read them, not the size of any one method's work.
+//
+// This method should be called before processing any requests.
+func (s *Server) SetConcurrentResponseBytes(limit int64) {
+	if limit <= 0 {
+		s.responseBudget = nil
+		return
+	}
+	s.responseBudget = semaphore.NewWeighted(limit)
 }
 
 // SetWSAdmissionEventHook registers a callback invoked on WS admission-control

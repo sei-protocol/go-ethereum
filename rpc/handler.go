@@ -79,6 +79,8 @@ type callProc struct {
 	ctx       context.Context
 	notifiers []*Notifier
 	isBatch   bool
+	// responseBytes is what this call charged to the server's response-byte budget. Sei.
+	responseBytes int64
 }
 
 func newHandler(connCtx context.Context, conn jsonWriter, idgen func() ID, reg *serviceRegistry, batchRequestLimit, batchResponseMaxSize int, tracerProvider trace.TracerProvider, sei handlerSeiConfig) *handler {
@@ -460,7 +462,10 @@ func (h *handler) startCallProc(fn func(*callProc)) {
 		ctx, cancel := context.WithCancel(h.rootCtx)
 		defer h.callWG.Done()
 		defer cancel()
-		fn(&callProc{ctx: ctx})
+		cp := &callProc{ctx: ctx}
+		// Sei: the call's responses have been written by the time it returns.
+		defer h.releaseResponseBytes(cp)
+		fn(cp)
 	}()
 }
 
@@ -542,7 +547,7 @@ func (h *handler) handleCallMsg(ctx *callProc, msg *jsonrpcMessage) *jsonrpcMess
 		// answer is returned so the caller can record errors on the SERVER span.
 		resp := h.handleCall(ctx, msg)
 		h.log.Debug("Served "+msg.Method, "duration", time.Since(start))
-		return resp
+		return h.admitResponse(ctx, msg, resp)
 
 	case msg.isCall():
 		resp := h.handleCall(ctx, msg)
@@ -558,7 +563,7 @@ func (h *handler) handleCallMsg(ctx *callProc, msg *jsonrpcMessage) *jsonrpcMess
 		} else {
 			h.log.Debug("Served "+msg.Method, logctx...)
 		}
-		return resp
+		return h.admitResponse(ctx, msg, resp)
 
 	case msg.hasValidID():
 		return msg.errorResponse(&invalidRequestError{"invalid request"})
