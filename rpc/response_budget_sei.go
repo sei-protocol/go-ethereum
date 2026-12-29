@@ -41,8 +41,9 @@ func (h *handler) admitResponse(cp *callProc, msg, resp *jsonrpcMessage) *jsonrp
 		return resp
 	}
 	// A subscribe answer carries only an ID, and refusing it would leave the client without the ID of a
-	// subscription the server has already registered and will stream to.
-	if msg.isSubscribe() {
+	// subscription the server has already registered and will stream to. A notification's answer is never
+	// written at all, so it holds nothing worth charging.
+	if msg.isSubscribe() || msg.isNotification() {
 		return resp
 	}
 	charge := responseBytes(resp)
