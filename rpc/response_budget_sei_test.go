@@ -17,6 +17,7 @@
 package rpc
 
 import (
+	"context"
 	"errors"
 	"net/http/httptest"
 	"strings"
@@ -47,7 +48,7 @@ func budgetedServer(t *testing.T, budget int64) *Client {
 func requireResponseBudgetError(t *testing.T, err error) {
 	t.Helper()
 	var rpcErr Error
-	if !errors.As(err, &rpcErr) || rpcErr.ErrorCode() != errcodeResponseBudget {
+	if !errors.As(err, &rpcErr) || rpcErr.ErrorCode() != errcodeResponseTooLarge {
 		t.Fatalf("want the response-budget error, got %v", err)
 	}
 }
@@ -107,6 +108,41 @@ func TestServerConcurrentResponseBytesBoundsABatchHeldTogether(t *testing.T) {
 		}
 	}
 	requireResponseBudgetError(t, batch[2].Error)
+}
+
+// A subscribe answer is never refused: the server has registered the subscription by the time the
+// answer exists, so a client refused its ID would be streamed to without knowing it.
+func TestServerConcurrentResponseBytesAlwaysAnswersSubscribe(t *testing.T) {
+	t.Parallel()
+
+	srv := newTestServer()
+	// One byte admits nothing, so a charged subscribe answer would be refused.
+	srv.SetConcurrentResponseBytes(1)
+	defer srv.Stop()
+	httpsrv := httptest.NewServer(srv.WebsocketHandler([]string{"*"}))
+	defer httpsrv.Close()
+
+	client, err := DialWebsocket(context.Background(), "ws"+strings.TrimPrefix(httpsrv.URL, "http"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	notifications := make(chan int, 1)
+	sub, err := client.Subscribe(context.Background(), "nftest", notifications, "someSubscription", 1, 7)
+	if err != nil {
+		t.Fatalf("subscribe was refused: %v", err)
+	}
+	defer sub.Unsubscribe()
+
+	select {
+	case got := <-notifications:
+		if got != 7 {
+			t.Fatalf("got notification %d", got)
+		}
+	case err := <-sub.Err():
+		t.Fatalf("subscription failed: %v", err)
+	}
 }
 
 // Zero leaves responses unbounded.

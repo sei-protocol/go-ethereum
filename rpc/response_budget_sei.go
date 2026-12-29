@@ -19,11 +19,9 @@ package rpc
 // Sei: a server-wide budget on the response bytes held in memory at once. handler.go calls into
 // this file at its choke points (handleCallMsg, startCallProc).
 
-const (
-	errcodeResponseBudget = -32005
-
-	errMsgResponseBudget = "response exceeds concurrent response-byte budget"
-)
+// errMsgResponseBudget is reported under errcodeResponseTooLarge, which already names a response the
+// server will not hand back; the budget is the other reason for that answer.
+const errMsgResponseBudget = "response exceeds concurrent response-byte budget"
 
 // responseBytes is what a response holds in memory: its result, or the error it carries instead.
 func responseBytes(resp *jsonrpcMessage) int64 {
@@ -42,12 +40,17 @@ func (h *handler) admitResponse(cp *callProc, msg, resp *jsonrpcMessage) *jsonrp
 	if h.responseBudget == nil {
 		return resp
 	}
+	// A subscribe answer carries only an ID, and refusing it would leave the client without the ID of a
+	// subscription the server has already registered and will stream to.
+	if msg.isSubscribe() {
+		return resp
+	}
 	charge := responseBytes(resp)
 	if charge == 0 {
 		return resp
 	}
 	if !h.responseBudget.TryAcquire(charge) {
-		return msg.errorResponse(&internalServerError{errcodeResponseBudget, errMsgResponseBudget})
+		return msg.errorResponse(&internalServerError{errcodeResponseTooLarge, errMsgResponseBudget})
 	}
 	cp.responseBytes += charge
 	return resp
